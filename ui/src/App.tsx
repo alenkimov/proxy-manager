@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Copy, Hash, Layers, Server, Settings } from 'lucide-react';
+import { Activity, Copy, Hash, Layers, Server, Settings, Terminal } from 'lucide-react';
 import { api } from './api';
 import { HealthAlertsView } from './components/HealthAlertsView';
+import { IntegrationView } from './components/IntegrationView';
 import { PrismLogo } from './components/PrismLogo';
 import { ProxiesView } from './components/ProxiesView';
 import { SettingsView } from './components/SettingsView';
@@ -17,7 +18,7 @@ import type {
   SummaryResponse,
 } from './types';
 
-type Tab = 'proxies' | 'slots' | 'health' | 'settings';
+type Tab = 'proxies' | 'slots' | 'health' | 'integration' | 'settings';
 
 export function App() {
   const [tab, setTab] = useState<Tab>('proxies');
@@ -203,6 +204,14 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`nav-item ${tab === 'integration' ? 'active' : ''}`}
+            onClick={() => setTab('integration')}
+          >
+            <Terminal size={15} />
+            <span>Интеграция</span>
+          </button>
+          <button
+            type="button"
             className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
             onClick={() => setTab('settings')}
           >
@@ -304,6 +313,14 @@ export function App() {
             proxies={proxies}
             activity={activity}
             onRefresh={refreshAll}
+            onToast={showToast}
+          />
+        )}
+        {tab === 'integration' && (
+          <IntegrationView
+            summary={summary}
+            projects={projects}
+            availableTags={tagCounts.map(([t]) => t)}
             onToast={showToast}
           />
         )}

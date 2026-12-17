@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Cloud, Copy, Download, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
+import { Cloud, Download, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { ProviderView, ProxyProtocol, SummaryResponse } from '../types';
 
@@ -22,26 +22,7 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
   const [shardxBusy, setShardxBusy] = useState(false);
   const [orderBusyId, setOrderBusyId] = useState<number | null>(null);
 
-  const bind = summary?.proxy_bind ?? '127.0.0.1:1080';
   const feeds = summary?.feeds;
-
-  const snippet = `# 1. curl_cffi (HTTP CONNECT, 1 локальный RTT, TLS-отпечаток не тронут)
-proxy = "http://<slot_id>:<slot_token>@${bind}"
-
-# 2. kurigram / Pyrogram (Telegram MTProto — SOCKS5, 0 утечек реального пароля)
-proxy = {
-    "scheme": "socks5",
-    "hostname": "${bind.split(':')[0]}",
-    "port": ${bind.split(':')[1] ?? '1080'},
-    "username": "<slot_id>",
-    "password": "<slot_token>",
-}
-
-# 3. httpx (Python) / reqwest (Rust)
-proxy = "http://<slot_id>:<slot_token>@${bind}"
-
-# 4. Быстрый тест через curl
-curl -x "http://<slot_id>:<slot_token>@${bind}" https://ipwho.is/`;
 
   const handleRefreshFeeds = async () => {
     setUpdating(true);
@@ -160,7 +141,7 @@ curl -x "http://<slot_id>:<slot_token>@${bind}" https://ipwho.is/`;
     <>
       <header className="command-bar">
         <div className="command-left">
-          <span className="page-title">Провайдеры, базы и клиенты</span>
+          <span className="page-title">Провайдеры и офлайн-базы</span>
         </div>
         <div className="command-right">
           {shardx && (
@@ -574,25 +555,6 @@ curl -x "http://<slot_id>:<slot_token>@${bind}" https://ipwho.is/`;
               можно положить в <code>data/feeds/</code> — движок подгрузит их через{' '}
               <code>mmap</code> автоматически.
             </p>
-          </div>
-        </section>
-
-        <section className="surface-card">
-          <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Подключение клиентов (чистый L4 TCP passthrough)</strong>
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                navigator.clipboard.writeText(snippet);
-                onToast('Сниппет скопирован');
-              }}
-            >
-              <Copy size={11} /> Копировать
-            </button>
-          </div>
-          <div className="surface-card-body">
-            <pre className="code-block">{snippet}</pre>
           </div>
         </section>
       </div>
