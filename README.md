@@ -40,3 +40,24 @@ PM_BIND_PROXY=127.0.0.1:1080 PM_BIND_UI=127.0.0.1:8090 ./proxy-manager --headles
 ```powershell
 cargo test --workspace --release -- --nocapture
 ```
+
+## Источники, вдохновение и благодарности
+
+Весь код проекта написан с нуля под лицензией MIT (без заимствования GPL-кода). При проектировании архитектуры, сетевого чекера и UX использованы идеи, спецификации и открытые инструменты следующих проектов:
+
+### Архитектурные паттерны и UX
+- **[ProxyShard/ShardBrowser](https://github.com/ProxyShard/ShardBrowser)** (MIT) — честный L4 probe `CONNECT ATYP=0x03` с двойным таймаутом `6s/12s`, дедупликация резидентских прокси по `(protocol, host, port, user, pass)`, строгое RFC 3986 кодирование `userinfo`, алгоритм мобильной ротации IP с опросом смены exit IP (дополнен SSRF-защитой), правая Peek-панель и `requestAnimationFrame`-батчинг массового чека.
+- **[Octo Browser](https://docs.octobrowser.net/)** и **[Dolphin Anty](https://docs.dolphin-anty.com/)** — паттерны эргономики таблицы прокси: настройка видимых колонок и плавающий нижний Bulk Action Dock.
+- **[monosans/proxy-scraper-checker](https://github.com/monosans/proxy-scraper-checker)** (MIT) — архитектура быстрого async-чекера и офлайн GeoIP/ASN обогащения через `mmap` `maxminddb`.
+- **[go-gost/gost](https://github.com/go-gost/gost)** (MIT) — паттерн атомарного immutable hot-swap таблицы маршрутизации.
+- **[shadowsocks/shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust)** (MIT) и **[plabayo/rama](https://github.com/plabayo/rama)** (MIT / Apache-2.0) — ориентиры по обработке SOCKS5 (RFC 1928/1929), HTTP `CONNECT` и read-only TLS SNI peek поверх `tokio`.
+
+### Офлайн-фиды чистоты IP и GeoIP
+- **[stamparm/ipsum](https://github.com/stamparm/ipsum)** (Unlicense) — ежедневный фид подозрительных/скомпрометированных IPv4 со скорингом.
+- **[X4BNet/lists_vpn](https://github.com/X4BNet/lists_vpn)** — списки CIDR датацентров и VPN-провайдеров.
+- **[oschwald/maxminddb-rust](https://github.com/oschwald/maxminddb-rust)** (ISC) — офлайн-чтение баз MaxMind GeoLite2 (`City` / `ASN`) через `mmap`.
+
+### Ключевые открытые зависимости
+- **Rust:** [tokio](https://github.com/tokio-rs/tokio), [axum](https://github.com/tokio-rs/axum), [sqlx](https://github.com/launchbadge/sqlx), [arc-swap](https://github.com/vorner/arc-swap), [reqwest](https://github.com/seanmonstar/reqwest), [rust-embed](https://github.com/pyrossh/rust-embed), [tauri-apps/tray-icon](https://github.com/tauri-apps/tray-icon).
+- **Web UI:** [React](https://github.com/facebook/react), [Vite](https://github.com/vitejs/vite), [Lucide](https://github.com/lucide-icons/lucide).
+
