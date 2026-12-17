@@ -386,12 +386,7 @@ export function App() {
           />
         )}
         {tab === 'integration' && (
-          <IntegrationView
-            summary={summary}
-            projects={projects}
-            availableTags={tagCounts.map(([t]) => t)}
-            onToast={showToast}
-          />
+          <IntegrationView summary={summary} onToast={showToast} />
         )}
         {tab === 'settings' && (
           <SettingsView
