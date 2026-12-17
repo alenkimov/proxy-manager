@@ -581,7 +581,6 @@ async fn get_feeds_status(State(state): State<AppState>) -> Json<serde_json::Val
 }
 
 async fn refresh_feeds(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let status = state.checker.intel.refresh_offline_feeds().await?;
-    state.notify_change("feeds");
+    let status = state.refresh_feeds_and_recompute().await?;
     Ok(Json(serde_json::to_value(status).unwrap()))
 }

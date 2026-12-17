@@ -1,9 +1,15 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   Ban,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
   Columns3,
   Copy,
+  Download,
   Eye,
   Plus,
   RefreshCw,
@@ -27,12 +33,14 @@ import type {
   SwapPreviewItem,
 } from '../types';
 import { parseBulkLinesLive } from '../utils/proxyParser';
+import { CountryFlag } from './CountryFlag';
 import { ModalDialog } from './ModalDialog';
 import { ProxyBulkEditor } from './ProxyBulkEditor';
 
 interface Props {
   proxies: ProxyView[];
   slots: SlotView[];
+  feedsLoaded: boolean;
   activeTag: string | null;
   onClearTag: () => void;
   liveProgress: Record<string, CheckProgressEvent>;
@@ -42,6 +50,9 @@ interface Props {
 }
 
 type ColumnKey = 'geo' | 'latency' | 'purity' | 'slots' | 'tags' | 'domains' | 'expires';
+type SortKey = 'proxy' | 'geo' | 'latency' | 'purity' | 'slots' | 'expires';
+type SortDir = 'asc' | 'desc';
+type GroupByKey = 'none' | 'country' | 'asn' | 'status' | 'tag';
 
 const DEFAULT_COLUMNS: Record<ColumnKey, boolean> = {
   geo: true,
@@ -54,18 +65,19 @@ const DEFAULT_COLUMNS: Record<ColumnKey, boolean> = {
 };
 
 const COLUMN_LABELS: Record<ColumnKey, string> = {
-  geo: 'Exit IP / Geo / ASN',
+  geo: 'Гео / ASN',
   latency: 'Пинг',
-  purity: 'Чистота IP',
+  purity: 'Чистота',
   slots: 'Слоты (1..N)',
   tags: 'Теги',
-  domains: 'Домены / Баны',
-  expires: 'Истекает',
+  domains: 'Домены',
+  expires: 'Срок',
 };
 
 export function ProxiesView({
   proxies,
   slots,
+  feedsLoaded,
   activeTag,
   onClearTag,
   liveProgress,
@@ -77,18 +89,69 @@ export function ProxiesView({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'degraded' | 'dead' | 'banned'>(
     'all'
   );
+  const [countryFilter, setCountryFilter] = useState<string | null>(null);
+  const [asnFilter, setAsnFilter] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [inspectedId, setInspectedId] = useState<string | null>(null);
   const lastClickIndexRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Octo-style customizable columns persisted in localStorage
+  // Persisted sorting
+  const [sortState, setSortState] = useState<{ key: SortKey; dir: SortDir } | null>(() => {
+    try {
+      const saved = localStorage.getItem('pm_sort_v1');
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+
+  const toggleSort = (key: SortKey) => {
+    setSortState((prev) => {
+      let next: { key: SortKey; dir: SortDir } | null;
+      if (!prev || prev.key !== key) next = { key, dir: 'asc' };
+      else if (prev.dir === 'asc') next = { key, dir: 'desc' };
+      else next = null;
+      try {
+        if (next) localStorage.setItem('pm_sort_v1', JSON.stringify(next));
+        else localStorage.removeItem('pm_sort_v1');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // Persisted grouping
+  const [groupBy, setGroupBy] = useState<GroupByKey>(() => {
+    try {
+      const saved = localStorage.getItem('pm_groupby_v1') as GroupByKey | null;
+      if (saved && ['none', 'country', 'asn', 'status', 'tag'].includes(saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return 'none';
+  });
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+
+  const changeGroupBy = (g: GroupByKey) => {
+    setGroupBy(g);
+    setCollapsedGroups(new Set());
+    try {
+      localStorage.setItem('pm_groupby_v1', g);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Persisted column visibility
   const [columns, setColumns] = useState<Record<ColumnKey, boolean>>(() => {
     try {
       const saved = localStorage.getItem('pm_visible_cols_v1');
       if (saved) return { ...DEFAULT_COLUMNS, ...JSON.parse(saved) };
     } catch {
-      // ignore storage errors
+      // ignore
     }
     return DEFAULT_COLUMNS;
   });
@@ -106,12 +169,48 @@ export function ProxiesView({
     });
   };
 
-  // Check tier state & unified in-flight check lock across Ping cell, row Check, Inspector, and Bulk Check
+  // Inline quick-add tag state
+  const [inlineTagProxyId, setInlineTagProxyId] = useState<string | null>(null);
+  const [inlineTagVal, setInlineTagVal] = useState('');
+
+  // Right-click context menu state
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; proxy: ProxyView } | null>(null);
+
+  // Check tier state & unified in-flight check lock
   const [checkTier, setCheckTier] = useState<CheckTier>('tier1_intel');
   const [probeDomains, setProbeDomains] = useState('');
   const [checkingIds, setCheckingIds] = useState<Set<string>>(new Set());
+  const [refreshingFeeds, setRefreshingFeeds] = useState(false);
 
-  // Clear per-row checking spinner once SSE progress arrives for that proxy
+  // Bulk Import modal
+  const [importOpen, setImportOpen] = useState(false);
+  const [importRaw, setImportRaw] = useState('');
+  const [importProto, setImportProto] = useState<ProxyProtocol>('http');
+  const [importKind, setImportKind] = useState<ProxyKind>('static_dc');
+  const [importTags, setImportTags] = useState('');
+  const [importMaxSlots, setImportMaxSlots] = useState(4);
+  const [importExpiry, setImportExpiry] = useState('');
+  const [importAutoCheck, setImportAutoCheck] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  const deferredImportRaw = useDeferredValue(importRaw);
+  const liveImportParsed = useMemo(
+    () => parseBulkLinesLive(deferredImportRaw, importProto, proxies),
+    [deferredImportRaw, importProto, proxies]
+  );
+
+  // Modals: Swap All, Reveal, Bulk Tag, Bulk Meta (Expiry/Limit)
+  const [swapModal, setSwapModal] = useState<{ proxy: ProxyView; plan: SwapPreviewItem[] } | null>(
+    null
+  );
+  const [revealModal, setRevealModal] = useState<RevealedProxySecret | null>(null);
+  const [bulkTagOpen, setBulkTagOpen] = useState(false);
+  const [bulkTagInput, setBulkTagInput] = useState('');
+  const [bulkMetaOpen, setBulkMetaOpen] = useState(false);
+  const [bulkMetaExpiry, setBulkMetaExpiry] = useState('');
+  const [bulkMetaSlots, setBulkMetaSlots] = useState('');
+
+  // Clear per-row checking spinner once SSE progress arrives
   useEffect(() => {
     setCheckingIds((prev) => {
       if (prev.size === 0) return prev;
@@ -126,6 +225,39 @@ export function ProxiesView({
       return changed ? next : prev;
     });
   }, [liveProgress]);
+
+  // Close context menu on any outside click / scroll
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [ctxMenu]);
+
+  // Keyboard shortcuts: `/` focuses search, `Esc` closes menus/inspector/selection
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inField =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      if (e.key === '/' && !inField) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'Escape' && !inField) {
+        if (ctxMenu) setCtxMenu(null);
+        else if (colsOpen) setColsOpen(false);
+        else if (inspectedId) setInspectedId(null);
+        else if (selected.size > 0) setSelected(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [ctxMenu, colsOpen, inspectedId, selected.size]);
 
   const markChecking = (ids: string[]) => {
     if (ids.length === 0) return;
@@ -146,72 +278,72 @@ export function ProxiesView({
     }, 25000);
   };
 
-  const handleQuickPing = async (proxyId: string) => {
-    if (checkingIds.has(proxyId)) return;
-    markChecking([proxyId]);
+  const runCheckWithTier = async (ids: string[], tier: CheckTier) => {
+    const targetIds = ids.length > 0 ? ids : proxies.map((p) => p.id);
+    const notBusy = targetIds.filter((id) => !checkingIds.has(id));
+    if (notBusy.length === 0) {
+      onToast('Проверка уже идёт');
+      return;
+    }
+    markChecking(notBusy);
     try {
-      const res = await api.checkProxies([proxyId], 'tier0_liveness', []);
-      if (!res.started && res.skipped_in_flight > 0) {
-        onToast('Эта прокси уже проверяется');
+      const domains =
+        tier === 'tier3_domains'
+          ? probeDomains
+              .split(/[,\s]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const res = await api.checkProxies(notBusy, tier, domains);
+      if (res.total === 0) {
+        onToast('Проверка уже идёт');
+      } else if (res.skipped_in_flight > 0) {
+        onToast(`Чек запущен (${res.total}, уже в работе: ${res.skipped_in_flight})`);
+      } else if (tier !== 'tier0_liveness' || res.total > 1) {
+        onToast(`Чек запущен (${res.total} · ${tierShortLabel(tier)})`);
       }
     } catch (e) {
       setCheckingIds((prev) => {
         const next = new Set(prev);
-        next.delete(proxyId);
+        notBusy.forEach((id) => next.delete(id));
         return next;
       });
-      onToast(`Ошибка пинга: ${(e as Error).message}`);
+      onToast(`Ошибка: ${(e as Error).message}`);
     }
   };
 
-  // Bulk Import modal
-  const [importOpen, setImportOpen] = useState(false);
-  const [importRaw, setImportRaw] = useState('');
-  const [importProto, setImportProto] = useState<ProxyProtocol>('http');
-  const [importKind, setImportKind] = useState<ProxyKind>('static_dc');
-  const [importTags, setImportTags] = useState('');
-  const [importMaxSlots, setImportMaxSlots] = useState(4);
-  const [importExpiry, setImportExpiry] = useState('');
-  const [importAutoCheck, setImportAutoCheck] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const handleRefreshFeedsNow = async () => {
+    if (refreshingFeeds) return;
+    setRefreshingFeeds(true);
+    onToast('Загрузка офлайн-баз ipsum + X4BNet...');
+    try {
+      const f = await api.refreshFeeds();
+      onToast(`Базы загружены: ipsum=${f.ipsum_entries}, DC=${f.datacenter_cidrs}, VPN=${f.vpn_cidrs}`);
+      onRefresh();
+    } catch (e) {
+      onToast(`Ошибка загрузки баз: ${(e as Error).message}`);
+    } finally {
+      setRefreshingFeeds(false);
+    }
+  };
 
-  const deferredImportRaw = useDeferredValue(importRaw);
-  const liveImportParsed = useMemo(
-    () => parseBulkLinesLive(deferredImportRaw, importProto, proxies),
-    [deferredImportRaw, importProto, proxies]
-  );
-
-  // Swap All modal & Reveal modal & Bulk Tag modal
-  const [swapModal, setSwapModal] = useState<{ proxy: ProxyView; plan: SwapPreviewItem[] } | null>(
-    null
-  );
-  const [revealModal, setRevealModal] = useState<RevealedProxySecret | null>(null);
-  const [bulkTagOpen, setBulkTagOpen] = useState(false);
-  const [bulkTagInput, setBulkTagInput] = useState('');
-
-  // Keyboard shortcuts: `/` focuses search, `Esc` closes inspector / clears selection
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inField =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if (e.key === '/' && !inField) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if (e.key === 'Escape' && !inField) {
-        if (colsOpen) setColsOpen(false);
-        else if (inspectedId) setInspectedId(null);
-        else if (selected.size > 0) setSelected(new Set());
+  // Precompute slot map by proxy_id for slot hover tooltips
+  const slotsByProxy = useMemo(() => {
+    const map = new Map<string, SlotView[]>();
+    for (const s of slots) {
+      if (s.primary_proxy_id) {
+        const arr = map.get(s.primary_proxy_id) ?? [];
+        arr.push(s);
+        map.set(s.primary_proxy_id, arr);
       }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [colsOpen, inspectedId, selected.size]);
+    }
+    return map;
+  }, [slots]);
 
-  const filtered = useMemo(() => {
+  // Filter + Sort
+  const filteredAndSorted = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return proxies.filter((p) => {
+    const list = proxies.filter((p) => {
       if (statusFilter === 'active' && p.status !== 'active') return false;
       if (statusFilter === 'degraded' && p.status !== 'degraded') return false;
       if (
@@ -226,6 +358,13 @@ export function ProxiesView({
         return false;
       }
       if (activeTag && !p.tags.includes(activeTag)) return false;
+      if (countryFilter && (p.intel?.country_code ?? '').toUpperCase() !== countryFilter) {
+        return false;
+      }
+      if (asnFilter) {
+        const asnKey = p.intel?.asn ? `AS${p.intel.asn}` : '';
+        if (asnKey !== asnFilter) return false;
+      }
       if (!q) return true;
       const hay = [
         p.label,
@@ -234,6 +373,8 @@ export function ProxiesView({
         p.protocol,
         p.intel?.exit_ip ?? '',
         p.intel?.country_code ?? '',
+        p.intel?.city ?? '',
+        p.intel?.asn ? `as${p.intel.asn}` : '',
         p.intel?.asn_org ?? '',
         ...p.tags,
       ]
@@ -241,7 +382,102 @@ export function ProxiesView({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [proxies, search, statusFilter, activeTag]);
+
+    if (!sortState) return list;
+    const { key, dir } = sortState;
+    const mul = dir === 'asc' ? 1 : -1;
+
+    return [...list].sort((a, b) => {
+      switch (key) {
+        case 'proxy':
+          return a.label.localeCompare(b.label) * mul;
+        case 'geo': {
+          const ga = `${a.intel?.country_code ?? 'ZZZ'} ${a.intel?.asn_org ?? ''}`;
+          const gb = `${b.intel?.country_code ?? 'ZZZ'} ${b.intel?.asn_org ?? ''}`;
+          return ga.localeCompare(gb) * mul;
+        }
+        case 'latency': {
+          const pa = getEffectivePing(a, liveProgress[a.id]) ?? 999_999;
+          const pb = getEffectivePing(b, liveProgress[b.id]) ?? 999_999;
+          return (pa - pb) * mul;
+        }
+        case 'purity': {
+          const fa = liveProgress[a.id]?.fraud_score ?? a.intel?.fraud_score ?? 999;
+          const fb = liveProgress[b.id]?.fraud_score ?? b.intel?.fraud_score ?? 999;
+          return (fa - fb) * mul;
+        }
+        case 'slots': {
+          const sa = a.active_slots_count / Math.max(1, a.max_slots);
+          const sb = b.active_slots_count / Math.max(1, b.max_slots);
+          return (sa - sb) * mul;
+        }
+        case 'expires': {
+          const ea = a.expires_at ? new Date(a.expires_at).getTime() : Number.MAX_SAFE_INTEGER;
+          const eb = b.expires_at ? new Date(b.expires_at).getTime() : Number.MAX_SAFE_INTEGER;
+          return (ea - eb) * mul;
+        }
+      }
+    });
+  }, [proxies, search, statusFilter, activeTag, countryFilter, asnFilter, sortState, liveProgress]);
+
+  // Grouping
+  const groupedSections = useMemo(() => {
+    if (groupBy === 'none') {
+      return [{ key: '__all__', title: '', flagCode: null as string | null, items: filteredAndSorted }];
+    }
+    const map = new Map<string, { title: string; flagCode: string | null; items: ProxyView[] }>();
+    for (const p of filteredAndSorted) {
+      let gKey = '';
+      let title = '';
+      let flagCode: string | null = null;
+      if (groupBy === 'country') {
+        const cc = p.intel?.country_code?.toUpperCase() ?? '';
+        gKey = cc || '—';
+        title = cc ? `${cc}${p.intel?.country_name ? ` · ${p.intel.country_name}` : ''}` : 'Без гео';
+        flagCode = cc || null;
+      } else if (groupBy === 'asn') {
+        gKey = p.intel?.asn ? `AS${p.intel.asn}` : 'no_asn';
+        title = p.intel?.asn
+          ? `AS${p.intel.asn}${p.intel.asn_org ? ` · ${p.intel.asn_org}` : ''}`
+          : 'Без ASN';
+      } else if (groupBy === 'status') {
+        gKey = p.status;
+        title = p.status;
+      } else {
+        const firstTag = p.tags[0];
+        gKey = firstTag ?? '__untagged__';
+        title = firstTag ? `#${firstTag}` : 'Без тега';
+      }
+      const entry = map.get(gKey) ?? { title, flagCode, items: [] };
+      entry.items.push(p);
+      map.set(gKey, entry);
+    }
+    return Array.from(map.entries())
+      .map(([key, v]) => ({ key, ...v }))
+      .sort((a, b) => b.items.length - a.items.length || a.title.localeCompare(b.title));
+  }, [filteredAndSorted, groupBy]);
+
+  // Footer live summary stats
+  const footerStats = useMemo(() => {
+    const countries = new Set<string>();
+    const asns = new Set<number>();
+    let pingSum = 0;
+    let pingCnt = 0;
+    for (const p of filteredAndSorted) {
+      if (p.intel?.country_code) countries.add(p.intel.country_code.toUpperCase());
+      if (p.intel?.asn) asns.add(p.intel.asn);
+      const ms = getEffectivePing(p, liveProgress[p.id]);
+      if (ms != null) {
+        pingSum += ms;
+        pingCnt++;
+      }
+    }
+    return {
+      countries: countries.size,
+      asns: asns.size,
+      avgPing: pingCnt > 0 ? Math.round(pingSum / pingCnt) : null,
+    };
+  }, [filteredAndSorted, liveProgress]);
 
   const inspectedProxy = useMemo(
     () => (inspectedId ? proxies.find((p) => p.id === inspectedId) ?? null : null),
@@ -257,6 +493,12 @@ export function ProxiesView({
     );
   }, [inspectedProxy, slots]);
 
+  const flatRowIndexMap = useMemo(() => {
+    const m = new Map<string, number>();
+    filteredAndSorted.forEach((p, idx) => m.set(p.id, idx));
+    return m;
+  }, [filteredAndSorted]);
+
   const handleCheckboxClick = (idx: number, id: string, shiftKey: boolean) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -266,7 +508,7 @@ export function ProxiesView({
             ? [lastClickIndexRef.current, idx]
             : [idx, lastClickIndexRef.current];
         for (let i = start; i <= end; i++) {
-          if (filtered[i]) next.add(filtered[i].id);
+          if (filteredAndSorted[i]) next.add(filteredAndSorted[i].id);
         }
       } else {
         if (next.has(id)) next.delete(id);
@@ -278,37 +520,44 @@ export function ProxiesView({
   };
 
   const toggleAllVisible = () => {
-    if (selected.size === filtered.length && filtered.length > 0) {
+    if (selected.size === filteredAndSorted.length && filteredAndSorted.length > 0) {
       setSelected(new Set());
     } else {
-      setSelected(new Set(filtered.map((p) => p.id)));
+      setSelected(new Set(filteredAndSorted.map((p) => p.id)));
     }
   };
 
-  const runCheck = async (ids: string[]) => {
-    const targetIds = ids.length > 0 ? ids : proxies.map((p) => p.id);
-    const notBusy = targetIds.filter((id) => !checkingIds.has(id));
-    if (notBusy.length === 0) {
-      onToast('Проверка уже идёт');
-      return;
-    }
-    markChecking(notBusy);
-    try {
-      const domains = probeDomains
-        .split(/[,\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await api.checkProxies(notBusy, checkTier, domains);
-      if (res.total === 0) {
-        onToast('Проверка уже идёт');
-      } else if (res.skipped_in_flight > 0) {
-        onToast(`Чек запущен (${res.total}, пропущено уже в работе: ${res.skipped_in_flight})`);
-      } else {
-        onToast(`Чек запущен (${res.total} прокси · ${tierShortLabel(checkTier)})`);
+  const toggleGroupSelection = (items: ProxyView[]) => {
+    const allIn = items.every((p) => selected.has(p.id));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const p of items) {
+        if (allIn) next.delete(p.id);
+        else next.add(p.id);
       }
-    } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
-    }
+      return next;
+    });
+  };
+
+  const commitInlineTag = async (proxy: ProxyView) => {
+    const clean = inlineTagVal
+      .split(/[,\s]+/)
+      .map((s) => s.trim().replace(/^#/, '').toLowerCase())
+      .filter(Boolean);
+    setInlineTagProxyId(null);
+    setInlineTagVal('');
+    if (clean.length === 0) return;
+    const merged = Array.from(new Set([...proxy.tags, ...clean]));
+    await api.patchProxy(proxy.id, { tags: merged });
+    onToast(`Тег добавлен к ${proxy.label}`);
+    onRefresh();
+  };
+
+  const setQuickExpiry30d = async (proxy: ProxyView) => {
+    const target = new Date(Date.now() + 30 * 86400_000).toISOString();
+    await api.patchProxy(proxy.id, { expires_at: target });
+    onToast(`Срок +30д установлен для ${proxy.label}`);
+    onRefresh();
   };
 
   const handleBulkDelete = async () => {
@@ -325,7 +574,7 @@ export function ProxiesView({
   const handleBulkAddTag = async () => {
     const newTags = bulkTagInput
       .split(/[,\s]+/)
-      .map((s) => s.trim().toLowerCase())
+      .map((s) => s.trim().replace(/^#/, '').toLowerCase())
       .filter(Boolean);
     if (newTags.length === 0) return;
     const ids = Array.from(selected);
@@ -339,6 +588,31 @@ export function ProxiesView({
     setBulkTagInput('');
     onToast(`Теги добавлены к ${ids.length} прокси`);
     onRefresh();
+  };
+
+  const handleBulkMetaApply = async () => {
+    const ids = Array.from(selected);
+    const patch: Record<string, unknown> = {};
+    if (bulkMetaExpiry) patch.expires_at = new Date(bulkMetaExpiry).toISOString();
+    const maxS = parseInt(bulkMetaSlots, 10);
+    if (Number.isFinite(maxS) && maxS >= 1) patch.max_slots = maxS;
+    if (Object.keys(patch).length === 0) return;
+    for (const id of ids) {
+      await api.patchProxy(id, patch);
+    }
+    setBulkMetaOpen(false);
+    setBulkMetaExpiry('');
+    setBulkMetaSlots('');
+    onToast(`Обновлено прокси: ${ids.length}`);
+    onRefresh();
+  };
+
+  const handleBulkExport = () => {
+    const lines = proxies
+      .filter((p) => selected.has(p.id))
+      .map((p) => `${p.protocol}://${p.host}:${p.port}`);
+    navigator.clipboard.writeText(lines.join('\n'));
+    onToast(`Скопировано ${lines.length} адресов (без секретов)`);
   };
 
   const handleCommitImport = async () => {
@@ -420,15 +694,38 @@ export function ProxiesView({
     }
   };
 
+  const visibleColCount =
+    3 + (Object.values(columns).filter(Boolean).length);
+
   return (
     <>
-      {/* Compact Command Header (Antigravity / Octo style) */}
+      {/* Compact Command Header */}
       <header className="command-bar">
         <div className="command-left">
           <span className="page-title">Прокси</span>
           {activeTag && (
             <button type="button" className="pill pill-blue" onClick={onClearTag} title="Сбросить тег">
               #{activeTag} <X size={11} />
+            </button>
+          )}
+          {countryFilter && (
+            <button
+              type="button"
+              className="pill pill-blue"
+              onClick={() => setCountryFilter(null)}
+              title="Сбросить фильтр страны"
+            >
+              <CountryFlag code={countryFilter} /> {countryFilter} <X size={11} />
+            </button>
+          )}
+          {asnFilter && (
+            <button
+              type="button"
+              className="pill pill-blue mono"
+              onClick={() => setAsnFilter(null)}
+              title="Сбросить фильтр ASN"
+            >
+              {asnFilter} <X size={11} />
             </button>
           )}
           <div className="segmented" role="tablist" aria-label="Фильтр статуса">
@@ -462,7 +759,7 @@ export function ProxiesView({
               ref={searchInputRef}
               className="search-input"
               type="search"
-              placeholder="Поиск IP, ASN, страны, тега..."
+              placeholder="Поиск IP, ASN, страны..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -471,22 +768,37 @@ export function ProxiesView({
 
           <select
             className="select"
-            style={{ height: 30, minWidth: 96 }}
+            style={{ height: 30 }}
+            aria-label="Группировка"
+            title="Группировать строки"
+            value={groupBy}
+            onChange={(e) => changeGroupBy(e.target.value as GroupByKey)}
+          >
+            <option value="none">Группы: нет</option>
+            <option value="country">По стране</option>
+            <option value="asn">По ASN</option>
+            <option value="status">По статусу</option>
+            <option value="tag">По тегу</option>
+          </select>
+
+          <select
+            className="select"
+            style={{ height: 30, minWidth: 94 }}
             aria-label="Уровень проверки"
             value={checkTier}
             onChange={(e) => setCheckTier(e.target.value as CheckTier)}
           >
-            <option value="tier0_liveness">T0 Liveness</option>
+            <option value="tier0_liveness">T0 Ping</option>
             <option value="tier1_intel">T1 Intel</option>
-            <option value="tier2_fraud">T2 + Fraud</option>
-            <option value="tier3_domains">T3 + Домены</option>
+            <option value="tier2_fraud">T2 Fraud</option>
+            <option value="tier3_domains">T3 Домены</option>
           </select>
 
           {checkTier === 'tier3_domains' && (
             <input
               className="input"
-              style={{ height: 30, width: 170 }}
-              placeholder="api.example.com, shop.example.org"
+              style={{ height: 30, width: 165 }}
+              placeholder="api.example.com"
               value={probeDomains}
               onChange={(e) => setProbeDomains(e.target.value)}
             />
@@ -495,14 +807,15 @@ export function ProxiesView({
           <button
             type="button"
             className="btn"
-            onClick={() => runCheck([])}
-            disabled={proxies.length === 0 || (proxies.length > 0 && proxies.every((p) => checkingIds.has(p.id)))}
+            onClick={() => runCheckWithTier([], checkTier)}
+            disabled={
+              proxies.length === 0 || (proxies.length > 0 && proxies.every((p) => checkingIds.has(p.id)))
+            }
             title="Прочекать все прокси"
           >
             <RefreshCw size={13} className={checkingIds.size > 0 ? 'pm-spin' : undefined} /> Чек
           </button>
 
-          {/* Octo-style column visibility toggle */}
           <div className="popover-wrap">
             <button
               type="button"
@@ -545,19 +858,19 @@ export function ProxiesView({
         </div>
       )}
 
-      {/* Split Workspace: Full-bleed Data Table + Right Peek Inspector Drawer */}
+      {/* Split Workspace */}
       <div className="split-body">
         <div className="table-pane">
           <div tabIndex={0} role="region" aria-label="Таблица прокси" className="grid-scroll">
-            {filtered.length === 0 ? (
+            {filteredAndSorted.length === 0 ? (
               <div className="empty-state">
                 <div style={{ fontWeight: 500, color: 'var(--text)' }}>
                   {proxies.length === 0 ? 'Список прокси пуст' : 'По текущему фильтру ничего не найдено'}
                 </div>
                 <div style={{ fontSize: 12.5, maxWidth: 420 }}>
-                  Вставь прокси пачкой в любом формате (<code>socks5://user:pass@host:port</code>,{' '}
-                  <code>host:port:user:pass</code>, <code>host:port@user:pass</code>) — парсер
-                  автоматически распознает протокол, теги и ссылки ротации.
+                  {proxies.length === 0
+                    ? 'Нажми «Импорт» и вставь список прокси в любом формате — редактор подсветит токены, дубли и ошибки на лету.'
+                    : 'Попробуй сбросить фильтр по стране, ASN, тегу или статусу.'}
                 </div>
                 {proxies.length === 0 && (
                   <button
@@ -578,247 +891,494 @@ export function ProxiesView({
                       <input
                         type="checkbox"
                         aria-label="Выбрать все"
-                        checked={filtered.length > 0 && selected.size === filtered.length}
+                        checked={
+                          filteredAndSorted.length > 0 && selected.size === filteredAndSorted.length
+                        }
                         onChange={toggleAllVisible}
                       />
                     </th>
-                    <th>Прокси</th>
-                    {columns.geo && <th>Exit IP / Гео</th>}
-                    {columns.latency && <th>Пинг</th>}
-                    {columns.purity && <th>Чистота</th>}
-                    {columns.slots && <th>Слоты</th>}
+                    <SortTh label="Прокси" sortKey="proxy" active={sortState} onSort={toggleSort} />
+                    {columns.geo && (
+                      <SortTh label="Гео / ASN" sortKey="geo" active={sortState} onSort={toggleSort} />
+                    )}
+                    {columns.latency && (
+                      <SortTh label="Пинг" sortKey="latency" active={sortState} onSort={toggleSort} />
+                    )}
+                    {columns.purity && (
+                      <SortTh label="Чистота" sortKey="purity" active={sortState} onSort={toggleSort} />
+                    )}
+                    {columns.slots && (
+                      <SortTh label="Слоты" sortKey="slots" active={sortState} onSort={toggleSort} />
+                    )}
                     {columns.tags && <th>Теги</th>}
                     {columns.domains && <th>Домены</th>}
-                    {columns.expires && <th>Срок</th>}
-                    <th style={{ width: 88, textAlign: 'right' }}></th>
+                    {columns.expires && (
+                      <SortTh label="Срок" sortKey="expires" active={sortState} onSort={toggleSort} />
+                    )}
+                    <th style={{ width: 76, textAlign: 'right' }}></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map((p, idx) => {
-                    const live = liveProgress[p.id];
-                    const effStatus = live?.status ?? p.status;
-                    const exitIp = live?.exit_ip ?? p.intel?.exit_ip;
-                    const cc = live?.country_code ?? p.intel?.country_code;
-                    const ping =
-                      live?.connect_ms ?? live?.ping_ms ?? p.intel?.connect_ms ?? p.intel?.ping_ms;
-                    const fraud = live?.fraud_score ?? p.intel?.fraud_score;
-                    const isSelected = selected.has(p.id);
-                    const isInspected = inspectedId === p.id;
-                    const badDomains = p.domain_health.filter((d) => d.state !== 'healthy');
+                  {groupedSections.map((group) => {
+                    const isCollapsed = collapsedGroups.has(group.key);
+                    const allGroupSelected =
+                      group.items.length > 0 && group.items.every((p) => selected.has(p.id));
+                    const groupAvgPing = computeAvgPing(group.items, liveProgress);
 
                     return (
-                      <tr
-                        key={p.id}
-                        className={
-                          isInspected ? 'row-inspected' : isSelected ? 'row-selected' : undefined
-                        }
-                        onClick={() => setInspectedId(isInspected ? null : p.id)}
-                      >
-                        <td
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCheckboxClick(idx, p.id, e.shiftKey);
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            aria-label={`Выбрать ${p.label}`}
-                            checked={isSelected}
-                            onChange={() => {}}
-                          />
-                        </td>
-                        <td>
-                          <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 8 }}>
-                            <StatusDot status={effStatus} />
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <span>{p.label}</span>
-                                <span className="pill" style={{ fontSize: 10 }}>
-                                  {p.protocol}
-                                </span>
-                                {p.has_rotation_url && (
-                                  <span className="pill pill-blue" style={{ fontSize: 10 }}>
-                                    mobile
+                      <Fragment key={group.key}>
+                        {groupBy !== 'none' && (
+                          <tr
+                            className="group-header-row"
+                            onClick={() =>
+                              setCollapsedGroups((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(group.key)) next.delete(group.key);
+                                else next.add(group.key);
+                                return next;
+                              })
+                            }
+                          >
+                            <td
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleGroupSelection(group.items);
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={allGroupSelected}
+                                aria-label={`Выбрать группу ${group.title}`}
+                                onChange={() => {}}
+                              />
+                            </td>
+                            <td colSpan={visibleColCount - 1}>
+                              <div className="group-header-inner">
+                                {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                {group.flagCode && <CountryFlag code={group.flagCode} />}
+                                <span className="group-title">{group.title}</span>
+                                <span className="pill mono">{group.items.length}</span>
+                                {groupAvgPing != null && (
+                                  <span className="muted mono" style={{ fontSize: 11 }}>
+                                    avg {groupAvgPing} ms
                                   </span>
                                 )}
                               </div>
-                              <div className="mono muted" style={{ fontSize: 11 }}>
-                                {p.host}:{p.port}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                        {columns.geo && (
-                          <td>
-                            <div className="mono" style={{ fontSize: 12 }}>
-                              {cc && <span className="sec">{cc} · </span>}
-                              {exitIp ?? <span className="muted">—</span>}
-                            </div>
-                            {p.intel?.asn_org && (
-                              <div
-                                className="muted"
-                                style={{
-                                  fontSize: 11,
-                                  maxWidth: 190,
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                }}
-                                title={p.intel.asn_org}
-                              >
-                                {p.intel.asn ? `AS${p.intel.asn} ` : ''}
-                                {p.intel.asn_org}
-                              </div>
-                            )}
-                          </td>
+                            </td>
+                          </tr>
                         )}
-                        {columns.latency && (
-                          <td
-                            className="mono"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className="ping-btn mono"
-                              title="Клик — проверить пинг (Tier 0)"
-                              disabled={checkingIds.has(p.id)}
-                              onClick={() => handleQuickPing(p.id)}
-                            >
-                              {checkingIds.has(p.id) ? (
-                                <RefreshCw size={12} className="pm-spin muted" />
-                              ) : ping != null ? (
-                                <span
-                                  style={{
-                                    color:
-                                      ping < 120
-                                        ? 'var(--green)'
-                                        : ping < 350
-                                        ? 'var(--text)'
-                                        : 'var(--amber)',
+
+                        {!isCollapsed &&
+                          group.items.map((p) => {
+                            const idx = flatRowIndexMap.get(p.id) ?? 0;
+                            const live = liveProgress[p.id];
+                            const effStatus = live?.status ?? p.status;
+                            const exitIp = live?.exit_ip ?? p.intel?.exit_ip;
+                            const cc = live?.country_code ?? p.intel?.country_code;
+                            const ping = getEffectivePing(p, live);
+                            const fraud = live?.fraud_score ?? p.intel?.fraud_score;
+                            const isSelected = selected.has(p.id);
+                            const isInspected = inspectedId === p.id;
+                            const badDomains = p.domain_health.filter((d) => d.state !== 'healthy');
+                            const hasCustomLabel =
+                              p.label.trim().length > 0 && p.label.trim() !== `${p.host}:${p.port}`;
+                            const exitDiffers = Boolean(exitIp && exitIp !== p.host);
+                            const bound = slotsByProxy.get(p.id) ?? [];
+                            const slotRatio = Math.min(1, p.active_slots_count / Math.max(1, p.max_slots));
+                            const ipTypeShort = formatIpTypeShort(p.intel?.ip_type);
+                            const purityIsUnverified =
+                              !feedsLoaded &&
+                              (fraud == null || fraud === 0) &&
+                              (p.intel?.blocklist_hits.length ?? 0) === 0;
+
+                            return (
+                              <tr
+                                key={p.id}
+                                className={
+                                  isInspected ? 'row-inspected' : isSelected ? 'row-selected' : undefined
+                                }
+                                onClick={() => setInspectedId(isInspected ? null : p.id)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  const x = Math.min(e.clientX, window.innerWidth - 210);
+                                  const y = Math.min(e.clientY, window.innerHeight - 290);
+                                  setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), proxy: p });
+                                }}
+                              >
+                                <td
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleCheckboxClick(idx, p.id, e.shiftKey);
                                   }}
                                 >
-                                  {ping} ms
-                                </span>
-                              ) : (
-                                <span className="muted">—</span>
-                              )}
-                            </button>
-                          </td>
-                        )}
-                        {columns.purity && (
-                          <td>
-                            {fraud != null ? (
-                              <span
-                                className={`pill mono ${
-                                  fraud <= 20
-                                    ? 'pill-green'
-                                    : fraud <= 50
-                                    ? 'pill-amber'
-                                    : 'pill-red'
-                                }`}
-                              >
-                                {fraud}
-                                {p.intel && p.intel.blocklist_hits.length > 0
-                                  ? ` · ${p.intel.blocklist_hits.length}`
-                                  : ''}
-                              </span>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                        )}
-                        {columns.slots && (
-                          <td className="mono">
-                            <span
-                              className={
-                                p.active_slots_count >= p.max_slots ? 'pill pill-amber' : 'sec'
-                              }
-                            >
-                              {p.active_slots_count}/{p.max_slots}
-                            </span>
-                          </td>
-                        )}
-                        {columns.tags && (
-                          <td>
-                            <div className="row-flex" style={{ gap: 4 }}>
-                              {p.tags.slice(0, 3).map((t) => (
-                                <span key={t} className="pill">
-                                  #{t}
-                                </span>
-                              ))}
-                              {p.tags.length > 3 && (
-                                <span className="muted" style={{ fontSize: 11 }}>
-                                  +{p.tags.length - 3}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                        )}
-                        {columns.domains && (
-                          <td>
-                            {badDomains.length === 0 ? (
-                              <span className="muted" style={{ fontSize: 11.5 }}>
-                                {p.domain_health.length > 0 ? `${p.domain_health.length} ok` : '—'}
-                              </span>
-                            ) : (
-                              <div className="row-flex" style={{ gap: 4 }}>
-                                {badDomains.slice(0, 2).map((d) => (
-                                  <span
-                                    key={d.domain_key}
-                                    className={`pill ${
-                                      d.state === 'banned' ? 'pill-red' : 'pill-amber'
-                                    }`}
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Выбрать ${p.label}`}
+                                    checked={isSelected}
+                                    onChange={() => {}}
+                                  />
+                                </td>
+
+                                {/* Proxy cell — ZERO duplicate host:port! */}
+                                <td>
+                                  <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 8 }}>
+                                    <StatusDot status={effStatus} />
+                                    <div style={{ minWidth: 0 }}>
+                                      <div className="proxy-primary-line">
+                                        {hasCustomLabel ? (
+                                          <span style={{ fontWeight: 500 }}>{p.label}</span>
+                                        ) : (
+                                          <span className="mono">
+                                            <span style={{ fontWeight: 500 }}>{p.host}</span>
+                                            <span className="muted">:{p.port}</span>
+                                          </span>
+                                        )}
+                                        <span className="pill" style={{ fontSize: 10 }}>
+                                          {p.protocol}
+                                        </span>
+                                        {p.has_rotation_url && (
+                                          <span className="pill pill-blue" style={{ fontSize: 10 }}>
+                                            mob
+                                          </span>
+                                        )}
+                                      </div>
+                                      {hasCustomLabel && (
+                                        <div className="mono muted" style={{ fontSize: 11 }}>
+                                          {p.host}:{p.port}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+
+                                {/* Geo / ASN cell — SVG flag, clickable filters, exit IP only when NAT/mobile */}
+                                {columns.geo && (
+                                  <td
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                    }}
                                   >
-                                    {d.domain_key}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </td>
-                        )}
-                        {columns.expires && (
-                          <td className="mono sec" style={{ fontSize: 11.5 }}>
-                            {formatExpiry(p.expires_at)}
-                          </td>
-                        )}
-                        <td
-                          style={{ textAlign: 'right' }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                          }}
-                        >
-                          <div className="row-actions">
-                            <button
-                              type="button"
-                              className="btn-icon"
-                              title={checkingIds.has(p.id) ? 'Проверяется...' : 'Проверить'}
-                              disabled={checkingIds.has(p.id)}
-                              onClick={() => runCheck([p.id])}
-                            >
-                              <RefreshCw size={13} className={checkingIds.has(p.id) ? 'pm-spin' : undefined} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-icon"
-                              title="1-Click Hot-Swap слотов"
-                              onClick={() => openSwapAllPreview(p)}
-                            >
-                              <ArrowLeftRight size={13} />
-                            </button>
-                            {p.has_rotation_url && (
-                              <button
-                                type="button"
-                                className="btn-icon"
-                                title="Сменить IP"
-                                onClick={() => handleRotate(p)}
-                              >
-                                <RotateCw size={13} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
+                                    <div className="geo-top-line">
+                                      {cc ? (
+                                        <button
+                                          type="button"
+                                          className="inline-filter-btn"
+                                          title={`Фильтр по стране ${cc}`}
+                                          onClick={() =>
+                                            setCountryFilter(
+                                              countryFilter === cc.toUpperCase() ? null : cc.toUpperCase()
+                                            )
+                                          }
+                                        >
+                                          <CountryFlag code={cc} />
+                                          <span className="mono" style={{ fontWeight: 500 }}>
+                                            {cc}
+                                          </span>
+                                          {p.intel?.city && (
+                                            <span className="sec">{p.intel.city}</span>
+                                          )}
+                                        </button>
+                                      ) : (
+                                        <span className="muted">—</span>
+                                      )}
+                                      {exitDiffers && (
+                                        <span className="mono muted" style={{ fontSize: 11 }} title="Внешний Exit IP отличается от адреса шлюза">
+                                          → {exitIp}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {p.intel?.asn_org && (
+                                      <button
+                                        type="button"
+                                        className="inline-filter-btn muted asn-line"
+                                        title={`Фильтр по ${p.intel.asn ? `AS${p.intel.asn}` : p.intel.asn_org}`}
+                                        onClick={() => {
+                                          if (p.intel?.asn) {
+                                            const k = `AS${p.intel.asn}`;
+                                            setAsnFilter(asnFilter === k ? null : k);
+                                          }
+                                        }}
+                                      >
+                                        {p.intel.asn ? `AS${p.intel.asn} ` : ''}
+                                        {p.intel.asn_org}
+                                      </button>
+                                    )}
+                                  </td>
+                                )}
+
+                                {/* Adaptive Click-to-Ping cell with speed bar */}
+                                {columns.latency && (
+                                  <td
+                                    className="mono"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="ping-btn mono"
+                                      title={formatPingTooltip(p, live)}
+                                      disabled={checkingIds.has(p.id)}
+                                      onClick={() => runCheckWithTier([p.id], 'tier0_liveness')}
+                                    >
+                                      {checkingIds.has(p.id) ? (
+                                        <RefreshCw size={12} className="pm-spin muted" />
+                                      ) : ping != null ? (
+                                        <span className="ping-wrap">
+                                          <span style={{ color: pingColor(ping) }}>{ping} ms</span>
+                                          <span className="ping-bar">
+                                            <span
+                                              className="ping-bar-fill"
+                                              style={{
+                                                width: `${Math.min(100, Math.max(12, Math.round((ping / 400) * 100)))}%`,
+                                                background: pingColor(ping),
+                                              }}
+                                            />
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span className="muted">—</span>
+                                      )}
+                                    </button>
+                                  </td>
+                                )}
+
+                                {/* Honest Purity + IP Type (ISP / DC / MOB) */}
+                                {columns.purity && (
+                                  <td
+                                    onClick={(e) => {
+                                      if (purityIsUnverified) {
+                                        e.stopPropagation();
+                                        handleRefreshFeedsNow();
+                                      }
+                                    }}
+                                  >
+                                    <div className="row-flex" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                                      {purityIsUnverified ? (
+                                        <button
+                                          type="button"
+                                          className="pill mono"
+                                          style={{ cursor: 'pointer' }}
+                                          title="Офлайн-базы чистоты ещё не скачаны. Клик — загрузить ipsum + X4BNet"
+                                          disabled={refreshingFeeds}
+                                        >
+                                          {refreshingFeeds ? '...' : 'n/a'}
+                                        </button>
+                                      ) : fraud != null ? (
+                                        <span
+                                          className={`pill mono ${
+                                            fraud <= 20
+                                              ? 'pill-green'
+                                              : fraud <= 50
+                                              ? 'pill-amber'
+                                              : 'pill-red'
+                                          }`}
+                                          title={
+                                            p.intel?.blocklist_hits.length
+                                              ? `Совпадения: ${p.intel.blocklist_hits.join(', ')}`
+                                              : 'Чисто по локальным базам'
+                                          }
+                                        >
+                                          {fraud}
+                                          {p.intel && p.intel.blocklist_hits.length > 0
+                                            ? ` · ${p.intel.blocklist_hits.length}`
+                                            : ''}
+                                        </span>
+                                      ) : (
+                                        <span className="muted">—</span>
+                                      )}
+                                      {ipTypeShort && (
+                                        <span
+                                          className={`pill mono ${
+                                            ipTypeShort === 'ISP'
+                                              ? 'pill-green'
+                                              : ipTypeShort === 'MOB'
+                                              ? 'pill-blue'
+                                              : ''
+                                          }`}
+                                          style={{ fontSize: 10 }}
+                                        >
+                                          {ipTypeShort}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                )}
+
+                                {/* Slots occupancy bar + tooltip */}
+                                {columns.slots && (
+                                  <td
+                                    className="mono"
+                                    title={
+                                      bound.length > 0
+                                        ? bound.map((s) => `${s.project_slug}: ${s.label}`).join('\n')
+                                        : 'Свободен'
+                                    }
+                                  >
+                                    <div className="slot-cell">
+                                      <span
+                                        className={
+                                          p.active_slots_count >= p.max_slots ? 'pill pill-amber' : 'sec'
+                                        }
+                                      >
+                                        {p.active_slots_count}/{p.max_slots}
+                                      </span>
+                                      <span className="slot-bar">
+                                        <span
+                                          className="slot-bar-fill"
+                                          style={{
+                                            width: `${Math.round(slotRatio * 100)}%`,
+                                            background:
+                                              slotRatio >= 1
+                                                ? 'var(--amber)'
+                                                : slotRatio > 0
+                                                ? 'var(--blue)'
+                                                : 'transparent',
+                                          }}
+                                        />
+                                      </span>
+                                    </div>
+                                  </td>
+                                )}
+
+                                {/* Tags with inline +тег on hover */}
+                                {columns.tags && (
+                                  <td
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                    }}
+                                  >
+                                    {inlineTagProxyId === p.id ? (
+                                      <input
+                                        className="inline-tag-input mono"
+                                        autoFocus
+                                        placeholder="tag..."
+                                        value={inlineTagVal}
+                                        onChange={(e) => setInlineTagVal(e.target.value)}
+                                        onBlur={() => commitInlineTag(p)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') commitInlineTag(p);
+                                          if (e.key === 'Escape') {
+                                            setInlineTagProxyId(null);
+                                            setInlineTagVal('');
+                                          }
+                                        }}
+                                      />
+                                    ) : (
+                                      <div className="row-flex" style={{ gap: 4 }}>
+                                        {p.tags.slice(0, 3).map((t) => (
+                                          <span key={t} className="pill">
+                                            #{t}
+                                          </span>
+                                        ))}
+                                        {p.tags.length > 3 && (
+                                          <span className="muted" style={{ fontSize: 11 }}>
+                                            +{p.tags.length - 3}
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="hover-add-btn"
+                                          title="Добавить тег"
+                                          onClick={() => {
+                                            setInlineTagProxyId(p.id);
+                                            setInlineTagVal('');
+                                          }}
+                                        >
+                                          + тег
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+
+                                {columns.domains && (
+                                  <td>
+                                    {badDomains.length === 0 ? (
+                                      <span className="muted" style={{ fontSize: 11.5 }}>
+                                        {p.domain_health.length > 0 ? `${p.domain_health.length} ok` : '—'}
+                                      </span>
+                                    ) : (
+                                      <div className="row-flex" style={{ gap: 4 }}>
+                                        {badDomains.slice(0, 2).map((d) => (
+                                          <span
+                                            key={d.domain_key}
+                                            className={`pill ${
+                                              d.state === 'banned' ? 'pill-red' : 'pill-amber'
+                                            }`}
+                                          >
+                                            {d.domain_key}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+
+                                {columns.expires && (
+                                  <td
+                                    className="mono sec"
+                                    style={{ fontSize: 11.5 }}
+                                    onClick={(e) => {
+                                      if (!p.expires_at) e.stopPropagation();
+                                    }}
+                                  >
+                                    {p.expires_at ? (
+                                      <span
+                                        style={{
+                                          color: isExpiringSoon(p.expires_at)
+                                            ? 'var(--amber)'
+                                            : undefined,
+                                        }}
+                                      >
+                                        {formatExpiry(p.expires_at)}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="hover-add-btn mono"
+                                        title="Быстро поставить срок +30 дней"
+                                        onClick={() => setQuickExpiry30d(p)}
+                                      >
+                                        +30д
+                                      </button>
+                                    )}
+                                  </td>
+                                )}
+
+                                <td
+                                  style={{ textAlign: 'right' }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                  }}
+                                >
+                                  <div className="row-actions">
+                                    <button
+                                      type="button"
+                                      className="btn-icon"
+                                      title={checkingIds.has(p.id) ? 'Проверяется...' : 'Проверить'}
+                                      disabled={checkingIds.has(p.id)}
+                                      onClick={() => runCheckWithTier([p.id], checkTier)}
+                                    >
+                                      <RefreshCw
+                                        size={13}
+                                        className={checkingIds.has(p.id) ? 'pm-spin' : undefined}
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-icon"
+                                      title="1-Click Hot-Swap слотов"
+                                      onClick={() => openSwapAllPreview(p)}
+                                    >
+                                      <ArrowLeftRight size={13} />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -826,23 +1386,49 @@ export function ProxiesView({
             )}
           </div>
 
-          {/* Dolphin Anty / Linear Floating Bulk Action Dock — scoped strictly to table-pane */}
+          {/* Antigravity / VS Code 26px Bottom Table Status Bar */}
+          <footer className="table-footer mono">
+            <span>
+              Показано <strong>{filteredAndSorted.length}</strong> из {proxies.length}
+            </span>
+            {footerStats.avgPing != null && (
+              <span>
+                avg <strong>{footerStats.avgPing} ms</strong>
+              </span>
+            )}
+            <span>{footerStats.countries} стран</span>
+            <span>{footerStats.asns} ASN</span>
+            {!feedsLoaded && (
+              <button
+                type="button"
+                className="footer-link-btn"
+                onClick={handleRefreshFeedsNow}
+                disabled={refreshingFeeds}
+              >
+                {refreshingFeeds ? 'Загрузка баз...' : 'Скачать офлайн-базы чистоты'}
+              </button>
+            )}
+          </footer>
+
+          {/* Floating Bulk Action Dock — scoped strictly to table-pane */}
           {selected.size > 0 && (
             <div className="bulk-dock" role="toolbar" aria-label="Массовые действия">
               <span className="bulk-count mono">Выбрано: {selected.size}</span>
               <button
                 type="button"
                 className="btn btn-xs"
-                onClick={() => runCheck(Array.from(selected))}
+                onClick={() => runCheckWithTier(Array.from(selected), checkTier)}
               >
                 <RefreshCw size={12} /> Чек ({tierShortLabel(checkTier)})
               </button>
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => setBulkTagOpen(true)}
-              >
+              <button type="button" className="btn btn-xs" onClick={() => setBulkTagOpen(true)}>
                 <Tag size={12} /> Теги
+              </button>
+              <button type="button" className="btn btn-xs" onClick={() => setBulkMetaOpen(true)}>
+                <CalendarClock size={12} /> Срок / Лимит
+              </button>
+              <button type="button" className="btn btn-xs" onClick={handleBulkExport}>
+                <Download size={12} /> Экспорт
               </button>
               <button type="button" className="btn btn-xs btn-danger" onClick={handleBulkDelete}>
                 <Trash2 size={12} /> Удалить
@@ -859,14 +1445,14 @@ export function ProxiesView({
           )}
         </div>
 
-        {/* Right Peek Inspector Drawer (ShardBrowser / Octo style) */}
+        {/* Right Peek Inspector Drawer */}
         {inspectedProxy && (
           <ProxyInspectorDrawer
             proxy={inspectedProxy}
             boundSlots={inspectedSlots}
             isChecking={checkingIds.has(inspectedProxy.id)}
             onClose={() => setInspectedId(null)}
-            onCheck={() => runCheck([inspectedProxy.id])}
+            onCheck={() => runCheckWithTier([inspectedProxy.id], checkTier)}
             onSwapAll={() => openSwapAllPreview(inspectedProxy)}
             onRotate={() => handleRotate(inspectedProxy)}
             onReveal={() => handleReveal(inspectedProxy)}
@@ -876,7 +1462,126 @@ export function ProxiesView({
         )}
       </div>
 
-      {/* Bulk Import Modal — Live IDE Syntax Highlighting & Instant Validation */}
+      {/* Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          className="ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              runCheckWithTier([p.id], 'tier0_liveness');
+            }}
+          >
+            <RefreshCw size={13} /> Быстрый пинг (T0)
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              runCheckWithTier([p.id], 'tier1_intel');
+            }}
+          >
+            <RefreshCw size={13} /> Полный чек (T1 Intel)
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              runCheckWithTier([p.id], 'tier2_fraud');
+            }}
+          >
+            <ShieldAlert size={13} /> Passive Fraud (T2)
+          </button>
+          <div className="ctx-sep" />
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              navigator.clipboard.writeText(`${p.host}:${p.port}`);
+              onToast(`Скопировано ${p.host}:${p.port}`);
+            }}
+          >
+            <Copy size={13} /> Копировать host:port
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              setInlineTagProxyId(p.id);
+              setInlineTagVal('');
+            }}
+          >
+            <Tag size={13} /> Добавить тег
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              openSwapAllPreview(p);
+            }}
+          >
+            <ArrowLeftRight size={13} /> Hot-Swap слотов
+          </button>
+          {ctxMenu.proxy.has_rotation_url && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                const p = ctxMenu.proxy;
+                setCtxMenu(null);
+                handleRotate(p);
+              }}
+            >
+              <RotateCw size={13} /> Сменить IP (Mobile)
+            </button>
+          )}
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              handleReveal(p);
+            }}
+          >
+            <Eye size={13} /> Показать секрет
+          </button>
+          <div className="ctx-sep" />
+          <button
+            type="button"
+            className="ctx-item ctx-danger"
+            onClick={async () => {
+              const p = ctxMenu.proxy;
+              setCtxMenu(null);
+              await api.deleteProxy(p.id);
+              if (inspectedId === p.id) setInspectedId(null);
+              onToast(`Удалён ${p.label}`);
+              onRefresh();
+            }}
+          >
+            <Trash2 size={13} /> Удалить прокси
+          </button>
+        </div>
+      )}
+
+      {/* Bulk Import Modal — Live IDE Syntax Highlighting */}
       <ModalDialog
         open={importOpen}
         title="Импорт прокси пачкой"
@@ -999,6 +1704,61 @@ export function ProxiesView({
         </div>
       </ModalDialog>
 
+      {/* Bulk Expiry / Max Slots Modal */}
+      <ModalDialog
+        open={bulkMetaOpen}
+        title={`Срок и лимит для ${selected.size} прокси`}
+        onClose={() => setBulkMetaOpen(false)}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setBulkMetaOpen(false)}>
+              Отмена
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleBulkMetaApply}>
+              Применить
+            </button>
+          </>
+        }
+      >
+        <div className="form-grid">
+          <div className="field">
+            <label>Дата истечения</label>
+            <input
+              className="input"
+              type="datetime-local"
+              value={bulkMetaExpiry}
+              onChange={(e) => setBulkMetaExpiry(e.target.value)}
+            />
+            <div className="row-flex" style={{ marginTop: 4 }}>
+              {[7, 30, 90].map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() =>
+                    setBulkMetaExpiry(new Date(Date.now() + days * 86400_000).toISOString().slice(0, 16))
+                  }
+                >
+                  +{days}д
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="field">
+            <label>Лимит слотов (1..N, опционально)</label>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={100}
+              placeholder="не менять"
+              value={bulkMetaSlots}
+              onChange={(e) => setBulkMetaSlots(e.target.value)}
+            />
+          </div>
+        </div>
+      </ModalDialog>
+
       {/* 1-Click Hot-Swap Preview Modal */}
       <ModalDialog
         open={Boolean(swapModal)}
@@ -1097,6 +1857,32 @@ export function ProxiesView({
         )}
       </ModalDialog>
     </>
+  );
+}
+
+function SortTh({
+  label,
+  sortKey,
+  active,
+  onSort,
+}: {
+  label: string;
+  sortKey: SortKey;
+  active: { key: SortKey; dir: SortDir } | null;
+  onSort: (k: SortKey) => void;
+}) {
+  const isMe = active?.key === sortKey;
+  return (
+    <th>
+      <button
+        type="button"
+        className={`sort-th-btn ${isMe ? 'sort-active' : ''}`}
+        onClick={() => onSort(sortKey)}
+      >
+        <span>{label}</span>
+        {isMe && (active.dir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+      </button>
+    </th>
   );
 }
 
@@ -1201,7 +1987,6 @@ function ProxyInspectorDrawer({
       </div>
 
       <div className="inspector-body">
-        {/* Quick Actions */}
         <div className="row-flex">
           <button type="button" className="btn btn-xs" disabled={isChecking} onClick={onCheck}>
             <RefreshCw size={12} className={isChecking ? 'pm-spin' : undefined} />{' '}
@@ -1220,7 +2005,6 @@ function ProxyInspectorDrawer({
           </button>
         </div>
 
-        {/* Network Intel */}
         <div className="insp-section">
           <div className="insp-title">Сеть и чистота IP</div>
           <div className="kv-grid">
@@ -1230,10 +2014,13 @@ function ProxyInspectorDrawer({
             </div>
             <div className="kv-item">
               <span className="kv-label">Гео</span>
-              <span className="kv-val">
-                {proxy.intel?.country_code
-                  ? `${proxy.intel.country_code}${proxy.intel.city ? `, ${proxy.intel.city}` : ''}`
-                  : '—'}
+              <span className="kv-val row-flex" style={{ gap: 5 }}>
+                {proxy.intel?.country_code && <CountryFlag code={proxy.intel.country_code} />}
+                <span>
+                  {proxy.intel?.country_code
+                    ? `${proxy.intel.country_code}${proxy.intel.city ? `, ${proxy.intel.city}` : ''}`
+                    : '—'}
+                </span>
               </span>
             </div>
             <div className="kv-item">
@@ -1276,7 +2063,6 @@ function ProxyInspectorDrawer({
           )}
         </div>
 
-        {/* Bound Slots across projects */}
         <div className="insp-section">
           <div className="insp-title">
             <span>Слоты на этом прокси</span>
@@ -1326,7 +2112,6 @@ function ProxyInspectorDrawer({
           )}
         </div>
 
-        {/* Per-Domain Health & Quick Ban */}
         <div className="insp-section">
           <div className="insp-title">Пер-доменное здоровье</div>
           {proxy.domain_health.length > 0 && (
@@ -1395,7 +2180,6 @@ function ProxyInspectorDrawer({
           </div>
         </div>
 
-        {/* Inline Settings Edit */}
         <div className="insp-section">
           <div className="insp-title">Параметры</div>
           <div className="field">
@@ -1472,6 +2256,60 @@ function ProxyInspectorDrawer({
       </div>
     </aside>
   );
+}
+
+function getEffectivePing(p: ProxyView, live?: CheckProgressEvent): number | null {
+  return live?.connect_ms ?? live?.ping_ms ?? p.intel?.connect_ms ?? p.intel?.ping_ms ?? null;
+}
+
+function computeAvgPing(
+  items: ProxyView[],
+  liveProgress: Record<string, CheckProgressEvent>
+): number | null {
+  let sum = 0;
+  let cnt = 0;
+  for (const p of items) {
+    const ms = getEffectivePing(p, liveProgress[p.id]);
+    if (ms != null) {
+      sum += ms;
+      cnt++;
+    }
+  }
+  return cnt > 0 ? Math.round(sum / cnt) : null;
+}
+
+function pingColor(ms: number): string {
+  if (ms < 180) return 'var(--green)';
+  if (ms <= 250) return 'var(--text)';
+  if (ms <= 450) return 'var(--amber)';
+  return 'var(--red)';
+}
+
+function formatPingTooltip(p: ProxyView, live?: CheckProgressEvent): string {
+  const parts: string[] = [];
+  const conn = live?.connect_ms ?? p.intel?.connect_ms;
+  const http = live?.ping_ms ?? p.intel?.ping_ms;
+  if (conn != null) parts.push(`L4 Connect: ${conn} ms`);
+  if (http != null) parts.push(`HTTPS Ping: ${http} ms`);
+  if (p.intel?.checked_at) {
+    parts.push(`Проверено: ${new Date(p.intel.checked_at).toLocaleTimeString()}`);
+  }
+  parts.push('Клик — быстро проверить пинг (Tier 0)');
+  return parts.join(' · ');
+}
+
+function formatIpTypeShort(t: string | null | undefined): string | null {
+  if (!t) return null;
+  const l = t.toLowerCase();
+  if (l === 'isp') return 'ISP';
+  if (l === 'hosting' || l === 'datacenter') return 'DC';
+  if (l === 'mobile') return 'MOB';
+  return null;
+}
+
+function isExpiringSoon(iso: string): boolean {
+  const hrs = (new Date(iso).getTime() - Date.now()) / 3600_000;
+  return hrs >= 0 && hrs <= 72;
 }
 
 function tierShortLabel(t: CheckTier): string {

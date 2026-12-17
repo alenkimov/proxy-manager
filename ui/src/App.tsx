@@ -270,6 +270,12 @@ export function App() {
           <ProxiesView
             proxies={proxies}
             slots={slots}
+            feedsLoaded={Boolean(
+              summary &&
+                (summary.feeds.ipsum_entries > 0 ||
+                  summary.feeds.vpn_cidrs > 0 ||
+                  summary.feeds.datacenter_cidrs > 0)
+            )}
             activeTag={activeTag}
             onClearTag={() => setActiveTag(null)}
             liveProgress={liveProgress}

@@ -154,7 +154,37 @@ impl AppState {
         })
     }
 
+    pub async fn refresh_feeds_and_recompute(&self) -> anyhow::Result<pm_checker::intel::FeedsStatus> {
+        let status = self.checker.intel.refresh_offline_feeds().await?;
+        // Instantly recompute offline purity & ip_type for all proxies that already have an exit_ip!
+        if let Ok(proxies) = self.store.list_proxies().await {
+            for p in proxies {
+                if let Some(mut intel) = p.intel {
+                    if intel.exit_ip.is_some() {
+                        self.checker.intel.enrich_existing_intel(&mut intel);
+                        let _ = self.store.upsert_proxy_intel(&p.id, &intel).await;
+                    }
+                }
+            }
+        }
+        let _ = self.reload_snapshot().await;
+        self.notify_change("proxies");
+        self.notify_change("feeds");
+        Ok(status)
+    }
+
     pub fn spawn_background_tasks(&self, mut dp_rx: mpsc::Receiver<DataPlaneEvent>) {
+        // 0. Auto-bootstrap free offline purity feeds (ipsum + X4BNet) on first launch if empty.
+        let state_feeds = self.clone();
+        tokio::spawn(async move {
+            let st = state_feeds.checker.intel.status();
+            if st.ipsum_entries == 0 && st.vpn_cidrs == 0 && st.datacenter_cidrs == 0 {
+                info!("Offline IP purity feeds empty — fetching stamparm/ipsum + X4BNet in background...");
+                if let Err(e) = state_feeds.refresh_feeds_and_recompute().await {
+                    warn!(error = %e, "Background offline feed fetch failed (will retry on user click)");
+                }
+            }
+        });
         // 1. Data Plane async event consumer (runs strictly off the Data Plane hot path).
         let state_ev = self.clone();
         tokio::spawn(async move {

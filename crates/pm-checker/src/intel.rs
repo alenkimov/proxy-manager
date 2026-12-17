@@ -219,11 +219,22 @@ impl OfflineIntelEngine {
             }
         }
 
+        // Expose offline enrichment cleanly so stored proxies can be recomputed instantly after feed updates.
         if let Some(ref ip_str) = intel.exit_ip.clone() {
             self.enrich_offline(&mut intel, ip_str);
         }
 
         intel
+    }
+
+    pub fn enrich_existing_intel(&self, intel: &mut ProxyIntelView) {
+        if let Some(ref ip_str) = intel.exit_ip.clone() {
+            // Reset offline-derived fields before recomputing against fresh feeds
+            intel.ip_type = None;
+            intel.fraud_score = None;
+            intel.blocklist_hits.clear();
+            self.enrich_offline(intel, ip_str);
+        }
     }
 
     /// Lightweight exit IP lookup used during mobile IP rotation polling.
@@ -390,13 +401,25 @@ impl OfflineIntelEngine {
                     || lower.contains("linode")
                     || lower.contains("datacamp")
                     || lower.contains("hosting")
+                    || lower.contains("cloud")
+                    || lower.contains("server")
+                    || lower.contains("colo")
+                    || lower.contains("vps")
+                    || lower.contains("dedicated")
+                    || lower.contains("m247")
+                    || lower.contains("choopa")
+                    || lower.contains("securelink")
+                    || lower.contains("digital network")
+                    || lower.contains("pfcloud")
+                    || lower.contains("datacenter")
                 {
                     intel.ip_type = Some("hosting".to_string());
-                    score = score.saturating_add(10);
+                    score = score.saturating_add(15);
                 } else if lower.contains("mobile")
                     || lower.contains("cellular")
                     || lower.contains("t-mobile")
                     || lower.contains("vodafone")
+                    || lower.contains("lte")
                 {
                     intel.ip_type = Some("mobile".to_string());
                 } else {
