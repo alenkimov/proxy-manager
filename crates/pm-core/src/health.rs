@@ -406,6 +406,16 @@ impl Store {
                     .await?;
                     changed = true;
                 } else if exp > now && (exp - now) <= Duration::hours(72) {
+                    // Suppress noisy expiring_soon alerts when provider auto-renewal is active
+                    // and this IP is not marked for deletion (del_np).
+                    let auto_renewing = p
+                        .provider_meta
+                        .as_ref()
+                        .map(|m| m.auto_renewal == Some(true) && !m.del_np)
+                        .unwrap_or(false);
+                    if auto_renewing {
+                        continue;
+                    }
                     let hours = (exp - now).num_hours().max(1);
                     let sev = if hours <= 24 {
                         AlertSeverity::Critical

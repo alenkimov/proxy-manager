@@ -44,6 +44,68 @@ export interface DomainHealthView {
   updated_at: string;
 }
 
+export interface ProxyProviderMeta {
+  provider_kind?: string | null;
+  provider_name?: string | null;
+  order_id?: number | null;
+  product_name?: string | null;
+  order_tag?: string | null;
+  auto_renewal?: boolean | null;
+  del_np?: boolean;
+  p0f_signature?: string | null;
+  http_port?: number | null;
+  socks_port?: number | null;
+}
+
+export interface ShardXOrderDetail {
+  order_id: number;
+  product_name: string;
+  cycle_name: string;
+  quantity: number;
+  price_paid: number;
+  addons_price_paid: number;
+  p0f_slots_available: number;
+  p0f_slots_used: number;
+  renewal_quantity: number;
+  renewal_price: number;
+  status: string;
+  created_at: string | null;
+  expires_at: string | null;
+  auto_renewal: boolean | null;
+  tag: string | null;
+}
+
+export interface ShardXResidentialTraffic {
+  proxy_type: string;
+  total_bytes: number;
+  remain_bytes: number;
+  spent_bytes: number;
+}
+
+export interface ShardXCachedState {
+  email: string;
+  wallet_balance_cents: number;
+  active_orders_count: number;
+  orders: ShardXOrderDetail[];
+  residential: ShardXResidentialTraffic[];
+  upcoming_auto_renewal_cents: number;
+  synced_at: string;
+}
+
+export interface ProviderView {
+  id: string;
+  name: string;
+  kind: string;
+  has_credentials: boolean;
+  preferred_protocol: ProxyProtocol;
+  balance_cache: ShardXCachedState | null;
+  sync_enabled: boolean;
+  last_synced_at: string | null;
+  proxies_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ProxyView {
   id: string;
   label: string;
@@ -58,6 +120,8 @@ export interface ProxyView {
   max_slots: number;
   active_slots_count: number;
   expires_at: string | null;
+  provider_id: string | null;
+  provider_meta: ProxyProviderMeta | null;
   status: ProxyStatus;
   notes: string;
   bytes_in: number;

@@ -11,6 +11,7 @@ import type {
   CheckProgressEvent,
   EventLogEntry,
   ProjectView,
+  ProviderView,
   ProxyView,
   SlotView,
   SummaryResponse,
@@ -24,6 +25,7 @@ export function App() {
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [providers, setProviders] = useState<ProviderView[]>([]);
   const [slots, setSlots] = useState<SlotView[]>([]);
   const [alerts, setAlerts] = useState<AlertView[]>([]);
   const [activity, setActivity] = useState<EventLogEntry[]>([]);
@@ -46,10 +48,11 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sum, prx, prj, sl, al, act] = await Promise.all([
+      const [sum, prx, prj, prov, sl, al, act] = await Promise.all([
         api.getSummary(),
         api.listProxies(),
         api.listProjects(),
+        api.listProviders(),
         api.listSlots(),
         api.listAlerts(false),
         api.listActivity(80),
@@ -57,6 +60,7 @@ export function App() {
       setSummary(sum);
       setProxies(prx.proxies);
       setProjects(prj.projects);
+      setProviders(prov.providers);
       setSlots(sl.slots);
       setAlerts(al.alerts);
       setActivity(act.events);
@@ -203,7 +207,8 @@ export function App() {
             onClick={() => setTab('settings')}
           >
             <Settings size={15} />
-            <span>Базы и клиенты</span>
+            <span>Провайдеры и базы</span>
+            {providers.length > 0 && <span className="nav-count">{providers.length}</span>}
           </button>
         </nav>
 
@@ -303,7 +308,12 @@ export function App() {
           />
         )}
         {tab === 'settings' && (
-          <SettingsView summary={summary} onRefresh={refreshAll} onToast={showToast} />
+          <SettingsView
+            summary={summary}
+            providers={providers}
+            onRefresh={refreshAll}
+            onToast={showToast}
+          />
         )}
       </main>
 

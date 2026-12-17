@@ -1,8 +1,9 @@
 use arc_swap::ArcSwap;
 use chrono::{Duration, Utc};
 use dashmap::DashSet;
+use pm_checker::shardx::{ShardXClient, ShardXCachedState};
 use pm_checker::{CheckTier, CheckerService, ProxyCheckProgress};
-use pm_core::db::Store;
+use pm_core::db::{ProviderSyncReport, Store};
 use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus};
 use pm_core::snapshot::RoutingSnapshot;
 use pm_dataplane::{ActiveTunnelRegistry, DataPlaneEvent, DataPlaneMetrics};
@@ -173,6 +174,80 @@ impl AppState {
         Ok(status)
     }
 
+    pub async fn sync_shardx_provider(
+        &self,
+        provider_id: &str,
+        auto_check_new: bool,
+    ) -> anyhow::Result<(ShardXCachedState, ProviderSyncReport)> {
+        let provider = self
+            .store
+            .get_provider(provider_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("provider '{}' not found", provider_id))?;
+        if provider.kind != "shardx" {
+            anyhow::bail!("provider '{}' is not a ShardX provider", provider.name);
+        }
+        let secret = self
+            .store
+            .get_provider_secret(provider_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ShardX API key is not configured"))?;
+
+        let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
+        let (cached, items) = client.fetch_full_sync(&provider.name).await?;
+
+        let report = self
+            .store
+            .sync_provider_proxies(provider_id, &items, 4)
+            .await?;
+
+        let cache_json = serde_json::to_value(&cached)?;
+        self.store
+            .update_provider_sync_cache(provider_id, &cache_json)
+            .await?;
+
+        // Alert if wallet balance cannot cover upcoming auto-renewals!
+        if cached.upcoming_auto_renewal_cents > 0
+            && cached.wallet_balance_cents < cached.upcoming_auto_renewal_cents
+        {
+            let bal_usd = (cached.wallet_balance_cents as f64) / 100.0;
+            let need_usd = (cached.upcoming_auto_renewal_cents as f64) / 100.0;
+            let msg = format!(
+                "ShardX ({}): баланс ${:.2} меньше суммы автопродлений ${:.2}",
+                cached.email, bal_usd, need_usd
+            );
+            let _ = self
+                .store
+                .create_alert(
+                    "low_balance",
+                    AlertSeverity::Warning,
+                    None,
+                    None,
+                    Some("shardx"),
+                    &msg,
+                )
+                .await;
+            let _ = self.sse_tx.send(SseMessage::AlertCreated {
+                kind: "low_balance".to_string(),
+                message: msg,
+            });
+        }
+
+        let _ = self.reload_snapshot().await;
+        self.notify_change("providers");
+        self.notify_change("proxies");
+
+        if auto_check_new && !report.new_proxy_ids.is_empty() {
+            let _ = self.start_check_job(
+                report.new_proxy_ids.clone(),
+                CheckTier::Tier1Intel,
+                vec![],
+            );
+        }
+
+        Ok((cached, report))
+    }
+
     pub fn spawn_background_tasks(&self, mut dp_rx: mpsc::Receiver<DataPlaneEvent>) {
         // 0. Auto-bootstrap free offline purity feeds (ipsum + X4BNet) on first launch if empty.
         let state_feeds = self.clone();
@@ -288,6 +363,31 @@ impl AppState {
                             }
                             Ok(false) => {}
                             Err(e) => warn!(error = %e, "housekeeping error"),
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. Periodic provider auto-sync (every 60 minutes) for providers with `sync_enabled = true`.
+        let state_prov = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            // Wait a short warm-up before the first tick runs so startup stays instant.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = state_prov.shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Ok(providers) = state_prov.store.list_providers().await {
+                            for p in providers {
+                                if p.sync_enabled && p.kind == "shardx" && p.has_credentials {
+                                    info!(provider_id = %p.id, "Running scheduled ShardX provider sync");
+                                    if let Err(e) = state_prov.sync_shardx_provider(&p.id, true).await {
+                                        warn!(provider_id = %p.id, error = %e, "Scheduled ShardX sync failed");
+                                    }
+                                }
+                            }
                         }
                     }
                 }

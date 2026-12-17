@@ -13,6 +13,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use pm_checker::CheckTier;
 use pm_checker::rotator::rotate_mobile_ip;
+use pm_checker::shardx::ShardXClient;
 use pm_core::allocator::EnsureSlotRequest;
 use pm_core::db::{CreateProjectInput, ProxyPatch};
 use pm_core::models::{
@@ -58,6 +59,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/{id}/swap-all", post(swap_all_on_proxy))
         .route("/proxies/{id}/domains/{domain}/ban", post(ban_proxy_domain))
         .route("/proxies/{id}/domains/{domain}/unban", post(unban_proxy_domain))
+        .route("/proxies/{id}/shardx/del-np", post(shardx_proxy_del_np))
+        .route("/proxies/{id}/shardx/signature", post(shardx_proxy_signature))
+        .route("/providers", get(list_providers))
+        .route("/providers/shardx", post(upsert_shardx_provider))
+        .route("/providers/{id}", delete(delete_provider))
+        .route("/providers/{id}/sync", post(sync_provider))
+        .route(
+            "/providers/{id}/shardx/orders/{order_id}/auto-renewal",
+            post(shardx_order_auto_renewal),
+        )
+        .route(
+            "/providers/{id}/shardx/orders/{order_id}/renew",
+            post(shardx_order_renew),
+        )
         .route("/projects", get(list_projects).post(create_project))
         .route("/slots", get(list_slots))
         .route("/slots/ensure", post(ensure_slot))
@@ -583,4 +598,283 @@ async fn get_feeds_status(State(state): State<AppState>) -> Json<serde_json::Val
 async fn refresh_feeds(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let status = state.refresh_feeds_and_recompute().await?;
     Ok(Json(serde_json::to_value(status).unwrap()))
+}
+
+// ─── Providers & ShardX Cloud API ─────────────────────────────────────────────
+
+async fn list_providers(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let providers = state.store.list_providers().await?;
+    Ok(Json(serde_json::json!({ "providers": providers })))
+}
+
+#[derive(Deserialize)]
+struct UpsertShardXReq {
+    #[serde(default = "default_shardx_name")]
+    name: String,
+    /// Optional when updating settings (`sync_enabled` / `preferred_protocol`) on an already connected ShardX provider.
+    api_key: Option<String>,
+    #[serde(default = "default_http")]
+    preferred_protocol: ProxyProtocol,
+    #[serde(default = "default_true")]
+    sync_enabled: bool,
+    #[serde(default = "default_true")]
+    sync_now: bool,
+}
+fn default_shardx_name() -> String {
+    "ShardX".to_string()
+}
+
+async fn upsert_shardx_provider(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertShardXReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // If a new API key is supplied, verify it live against `/user/api/me` before persisting.
+    if let Some(ref key) = req.api_key {
+        if !key.trim().is_empty() {
+            let client = ShardXClient::new(key.clone(), req.preferred_protocol)?;
+            client.get_me().await.map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("Не удалось проверить API-ключ ShardX: {e}"),
+                )
+            })?;
+        }
+    }
+
+    let provider = state
+        .store
+        .upsert_provider(
+            &req.name,
+            "shardx",
+            req.api_key.as_deref(),
+            req.preferred_protocol,
+            req.sync_enabled,
+        )
+        .await?;
+
+    if !provider.has_credentials {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Укажите API-ключ ShardX".into(),
+        ));
+    }
+
+    let mut sync_report = None;
+    if req.sync_now {
+        let (_, rep) = state.sync_shardx_provider(&provider.id, true).await?;
+        sync_report = Some(rep);
+    } else {
+        state.notify_change("providers");
+    }
+
+    let refreshed = state
+        .store
+        .get_provider(&provider.id)
+        .await?
+        .unwrap_or(provider);
+
+    Ok(Json(serde_json::json!({
+        "provider": refreshed,
+        "sync_report": sync_report,
+    })))
+}
+
+async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state.store.delete_provider(&id).await?;
+    if !deleted {
+        return Err(ApiError(StatusCode::NOT_FOUND, "provider not found".into()));
+    }
+    state.notify_change("providers");
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn sync_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (cached, report) = state.sync_shardx_provider(&id, true).await?;
+    let provider = state.store.get_provider(&id).await?;
+    Ok(Json(serde_json::json!({
+        "provider": provider,
+        "state": cached,
+        "report": report,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DelNpReq {
+    value: bool,
+}
+
+async fn shardx_proxy_del_np(
+    State(state): State<AppState>,
+    Path(proxy_id): Path<String>,
+    Json(req): Json<DelNpReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(proxy) = state.store.get_proxy_view(&proxy_id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    };
+    let Some(provider_id) = proxy.provider_id.as_deref() else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Этот прокси не привязан к провайдеру ShardX".into(),
+        ));
+    };
+    let mut meta = proxy.provider_meta.clone().unwrap_or_default();
+    let Some(order_id) = meta.order_id else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "У прокси отсутствует order_id ShardX".into(),
+        ));
+    };
+    let Some(secret) = state.store.get_provider_secret(provider_id).await? else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "API-ключ ShardX не найден".into(),
+        ));
+    };
+
+    let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
+    let msg = client.set_del_np(order_id, &proxy.host, req.value).await?;
+
+    meta.del_np = req.value;
+    state.store.update_proxy_provider_meta(&proxy_id, &meta).await?;
+    let _ = state
+        .store
+        .record_event(
+            "shardx_del_np",
+            Some(&proxy_id),
+            None,
+            None,
+            &format!(
+                "ShardX order #{order_id} IP {}: del_np={} ({msg})",
+                proxy.host, req.value
+            ),
+        )
+        .await;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "del_np": req.value,
+        "message": msg,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SignatureReq {
+    signature: String,
+}
+
+async fn shardx_proxy_signature(
+    State(state): State<AppState>,
+    Path(proxy_id): Path<String>,
+    Json(req): Json<SignatureReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(proxy) = state.store.get_proxy_view(&proxy_id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    };
+    let Some(provider_id) = proxy.provider_id.as_deref() else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Этот прокси не привязан к провайдеру ShardX".into(),
+        ));
+    };
+    let mut meta = proxy.provider_meta.clone().unwrap_or_default();
+    let Some(order_id) = meta.order_id else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "У прокси отсутствует order_id ShardX".into(),
+        ));
+    };
+    let Some(secret) = state.store.get_provider_secret(provider_id).await? else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "API-ключ ShardX не найден".into(),
+        ));
+    };
+
+    let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
+    let msg = client
+        .set_p0f_signature(order_id, &proxy.host, &req.signature)
+        .await?;
+
+    let clean_sig = req.signature.trim().to_ascii_lowercase();
+    meta.p0f_signature = Some(clean_sig.clone());
+    state.store.update_proxy_provider_meta(&proxy_id, &meta).await?;
+    let _ = state
+        .store
+        .record_event(
+            "shardx_p0f_signature",
+            Some(&proxy_id),
+            None,
+            None,
+            &format!(
+                "ShardX order #{order_id} IP {}: p0f signature={} ({msg})",
+                proxy.host, clean_sig
+            ),
+        )
+        .await;
+    state.notify_change("proxies");
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "signature": clean_sig,
+        "message": msg,
+    })))
+}
+
+#[derive(Deserialize)]
+struct AutoRenewalReq {
+    auto_renewal: bool,
+}
+
+async fn shardx_order_auto_renewal(
+    State(state): State<AppState>,
+    Path((provider_id, order_id)): Path<(String, i64)>,
+    Json(req): Json<AutoRenewalReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(secret) = state.store.get_provider_secret(&provider_id).await? else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "API-ключ ShardX не найден".into(),
+        ));
+    };
+    let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
+    let msg = client.set_auto_renewal(order_id, req.auto_renewal).await?;
+    state
+        .store
+        .update_order_auto_renewal_meta(&provider_id, order_id, req.auto_renewal)
+        .await?;
+    // Refresh cached provider state so the orders table updates immediately.
+    let _ = state.sync_shardx_provider(&provider_id, false).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "auto_renewal": req.auto_renewal,
+        "message": msg,
+    })))
+}
+
+async fn shardx_order_renew(
+    State(state): State<AppState>,
+    Path((provider_id, order_id)): Path<(String, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(secret) = state.store.get_provider_secret(&provider_id).await? else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "API-ключ ShardX не найден".into(),
+        ));
+    };
+    let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
+    let msg = client.renew_order(order_id).await?;
+    let _ = state.sync_shardx_provider(&provider_id, true).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": msg,
+    })))
 }

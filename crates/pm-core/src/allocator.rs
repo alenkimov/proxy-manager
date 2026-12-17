@@ -295,11 +295,21 @@ pub fn rank_candidate_proxies(
             score += 250.0;
         }
 
-        // Priority 5: Expiry headroom (penalize proxies expiring within 72h).
-        if let Some(exp) = p.expires_at {
-            let hours_left = (exp - now).num_hours();
-            if hours_left < 72 {
-                score += ((72 - hours_left.max(0)) as f64) * 20.0;
+        // Priority 5: Expiry headroom (penalize proxies marked del-np or expiring within 72h without auto-renewal).
+        let is_del_np = p.provider_meta.as_ref().map(|m| m.del_np).unwrap_or(false);
+        let auto_renewing = p
+            .provider_meta
+            .as_ref()
+            .map(|m| m.auto_renewal == Some(true) && !m.del_np)
+            .unwrap_or(false);
+        if is_del_np {
+            score += 2000.0;
+        } else if !auto_renewing {
+            if let Some(exp) = p.expires_at {
+                let hours_left = (exp - now).num_hours();
+                if hours_left < 72 {
+                    score += ((72 - hours_left.max(0)) as f64) * 20.0;
+                }
             }
         }
 

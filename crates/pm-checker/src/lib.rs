@@ -1,6 +1,7 @@
 pub mod intel;
 pub mod probe;
 pub mod rotator;
+pub mod shardx;
 
 use crate::intel::OfflineIntelEngine;
 use crate::probe::{run_tier0_probe, run_tier3_domain_probe, status_from_probe};

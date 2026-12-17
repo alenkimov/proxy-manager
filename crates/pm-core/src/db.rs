@@ -1,11 +1,11 @@
 use crate::crypto::{SecretVault, generate_slot_token, hash_token_hex};
 use crate::models::{
     AlertSeverity, AlertView, DomainHealthState, DomainHealthView, EventLogEntry, FailoverMode,
-    IsolationMode, ProjectView, ProxyCredentials, ProxyIntelView, ProxyKind, ProxyProtocol,
-    ProxyStatus, ProxyView, RevealedProxySecret, SlotDomainOverrideView, SlotView, make_slot_id,
-    normalize_domain_key,
+    IsolationMode, ProjectView, ProviderView, ProxyCredentials, ProxyIntelView, ProxyKind,
+    ProxyProtocol, ProxyProviderMeta, ProxyStatus, ProxyView, RevealedProxySecret,
+    SlotDomainOverrideView, SlotView, make_slot_id, normalize_domain_key,
 };
-use crate::parser::{ParsedProxyLine, format_proxy_url};
+use crate::parser::{ParsedProxyLine, compute_endpoint_fingerprint, format_proxy_url};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,52 @@ pub struct BulkImportReport {
     pub updated: usize,
     pub skipped_duplicates: usize,
     pub proxy_ids: Vec<String>,
+}
+
+/// Decrypted provider configuration (strictly in-memory; never logged or serialized to public views).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProviderConfigSecret {
+    pub api_key: String,
+    #[serde(default = "default_http_proto")]
+    pub preferred_protocol: ProxyProtocol,
+}
+
+fn default_http_proto() -> ProxyProtocol {
+    ProxyProtocol::Http
+}
+
+impl std::fmt::Debug for ProviderConfigSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfigSecret")
+            .field("api_key", &"[REDACTED]")
+            .field("preferred_protocol", &self.preferred_protocol)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderProxySyncItem {
+    pub protocol: ProxyProtocol,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub alt_port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub order_id: Option<i64>,
+    pub label: String,
+    pub tags: Vec<String>,
+    pub meta: ProxyProviderMeta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderSyncReport {
+    pub imported: usize,
+    pub updated: usize,
+    pub expired: usize,
+    pub total_active: usize,
+    pub new_proxy_ids: Vec<String>,
 }
 
 impl Store {
@@ -286,6 +332,7 @@ impl Store {
         let rows = sqlx::query(
             r#"SELECT id, label, kind, protocol, host, port, has_auth, has_rotation_url,
                       rotation_cooldown_sec, last_rotated_at, max_slots, expires_at,
+                      provider_id, provider_meta_json,
                       status, notes, bytes_in, bytes_out, created_at, updated_at
                FROM proxies ORDER BY created_at DESC"#,
         )
@@ -300,6 +347,9 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.get("id");
+            let provider_id: Option<String> = row.get("provider_id");
+            let meta_raw: String = row.get("provider_meta_json");
+            let provider_meta = parse_provider_meta(&meta_raw, provider_id.is_some());
             out.push(ProxyView {
                 label: row.get("label"),
                 kind: ProxyKind::from_db(row.get::<String, _>("kind").as_str()),
@@ -313,6 +363,8 @@ impl Store {
                 max_slots: row.get("max_slots"),
                 active_slots_count: *slot_counts.get(&id).unwrap_or(&0),
                 expires_at: parse_opt_dt(row.get("expires_at")),
+                provider_id,
+                provider_meta,
                 status: ProxyStatus::from_db(row.get::<String, _>("status").as_str()),
                 notes: row.get("notes"),
                 bytes_in: row.get("bytes_in"),
@@ -326,6 +378,11 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    pub async fn get_proxy_view(&self, proxy_id: &str) -> Result<Option<ProxyView>> {
+        let proxies = self.list_proxies().await?;
+        Ok(proxies.into_iter().find(|p| p.id == proxy_id))
     }
 
     pub async fn get_raw_proxy(&self, proxy_id: &str) -> Result<Option<RawProxyRecord>> {
@@ -1219,6 +1276,467 @@ impl Store {
         }
         Ok(out)
     }
+
+    // ─── Providers (API integrations like ShardX) ───────────────────────────────
+
+    pub async fn upsert_provider(
+        &self,
+        name: &str,
+        kind: &str,
+        api_key_plain: Option<&str>,
+        preferred_protocol: ProxyProtocol,
+        sync_enabled: bool,
+    ) -> Result<ProviderView> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            bail!("provider name must not be empty");
+        }
+        let now = Utc::now().to_rfc3339();
+        let existing: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, config_enc FROM providers WHERE kind = ? AND name = ?")
+                .bind(kind)
+                .bind(clean_name)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        let provider_id = if let Some((id, existing_enc)) = existing {
+            let final_api_key = match api_key_plain {
+                Some(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
+                _ => existing_enc
+                    .as_deref()
+                    .and_then(|enc| self.vault.decrypt(enc).ok())
+                    .and_then(|json| serde_json::from_str::<ProviderConfigSecret>(&json).ok())
+                    .map(|c| c.api_key),
+            };
+            let config_enc = match final_api_key {
+                Some(key) => {
+                    let payload = serde_json::to_string(&ProviderConfigSecret {
+                        api_key: key,
+                        preferred_protocol,
+                    })?;
+                    Some(self.vault.encrypt(&payload)?)
+                }
+                None => None,
+            };
+            sqlx::query(
+                "UPDATE providers SET config_enc = ?, sync_enabled = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(config_enc)
+            .bind(if sync_enabled { 1i64 } else { 0i64 })
+            .bind(&now)
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
+            id
+        } else {
+            let id = format!(
+                "prv_{}",
+                ulid::Ulid::new().to_string().to_ascii_lowercase()
+            );
+            let config_enc = match api_key_plain {
+                Some(k) if !k.trim().is_empty() => {
+                    let payload = serde_json::to_string(&ProviderConfigSecret {
+                        api_key: k.trim().to_string(),
+                        preferred_protocol,
+                    })?;
+                    Some(self.vault.encrypt(&payload)?)
+                }
+                _ => None,
+            };
+            sqlx::query(
+                r#"INSERT INTO providers (id, name, kind, config_enc, sync_enabled, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(&id)
+            .bind(clean_name)
+            .bind(kind)
+            .bind(config_enc)
+            .bind(if sync_enabled { 1i64 } else { 0i64 })
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+            id
+        };
+
+        self.get_provider(&provider_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("upserted provider disappeared"))
+    }
+
+    pub async fn list_providers(&self) -> Result<Vec<ProviderView>> {
+        let rows = sqlx::query(
+            r#"SELECT p.id, p.name, p.kind, p.config_enc, p.balance_cache, p.sync_enabled,
+                      p.last_synced_at, p.created_at, p.updated_at,
+                      (SELECT COUNT(*) FROM proxies pr WHERE pr.provider_id = p.id) AS proxy_cnt
+               FROM providers p ORDER BY p.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let config_enc: Option<String> = row.get("config_enc");
+            let preferred_protocol = config_enc
+                .as_deref()
+                .and_then(|enc| self.vault.decrypt(enc).ok())
+                .and_then(|json| serde_json::from_str::<ProviderConfigSecret>(&json).ok())
+                .map(|c| c.preferred_protocol)
+                .unwrap_or(ProxyProtocol::Http);
+            let balance_cache = row
+                .get::<Option<String>, _>("balance_cache")
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            out.push(ProviderView {
+                id: row.get("id"),
+                name: row.get("name"),
+                kind: row.get("kind"),
+                has_credentials: config_enc.is_some(),
+                preferred_protocol,
+                balance_cache,
+                sync_enabled: row.get::<i64, _>("sync_enabled") != 0,
+                last_synced_at: parse_opt_dt(row.get("last_synced_at")),
+                proxies_count: row.get("proxy_cnt"),
+                created_at: parse_dt(row.get("created_at")),
+                updated_at: parse_dt(row.get("updated_at")),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_provider(&self, id: &str) -> Result<Option<ProviderView>> {
+        let all = self.list_providers().await?;
+        Ok(all.into_iter().find(|p| p.id == id))
+    }
+
+    pub async fn get_provider_secret(&self, id: &str) -> Result<Option<ProviderConfigSecret>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT config_enc FROM providers WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((Some(enc),)) = row else {
+            return Ok(None);
+        };
+        let raw = self.vault.decrypt(&enc)?;
+        let cfg: ProviderConfigSecret = serde_json::from_str(&raw)?;
+        Ok(Some(cfg))
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> Result<bool> {
+        // Clear provider metadata on linked proxies (FK sets provider_id = NULL automatically).
+        sqlx::query("UPDATE proxies SET provider_order_id = NULL, provider_meta_json = '{}' WHERE provider_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        let res = sqlx::query("DELETE FROM providers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_provider_sync_cache(
+        &self,
+        id: &str,
+        balance_cache: &serde_json::Value,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE providers SET balance_cache = ?, last_synced_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(serde_json::to_string(balance_cache)?)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_proxy_provider_meta(
+        &self,
+        proxy_id: &str,
+        meta: &ProxyProviderMeta,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE proxies SET provider_meta_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(serde_json::to_string(meta)?)
+        .bind(&now)
+        .bind(proxy_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_order_auto_renewal_meta(
+        &self,
+        provider_id: &str,
+        order_id: i64,
+        auto_renewal: bool,
+    ) -> Result<()> {
+        let rows = sqlx::query(
+            "SELECT id, provider_meta_json FROM proxies WHERE provider_id = ? AND provider_order_id = ?",
+        )
+        .bind(provider_id)
+        .bind(order_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let now = Utc::now().to_rfc3339();
+        for row in rows {
+            let pid: String = row.get("id");
+            let meta_raw: String = row.get("provider_meta_json");
+            let mut meta: ProxyProviderMeta =
+                serde_json::from_str(&meta_raw).unwrap_or_default();
+            meta.auto_renewal = Some(auto_renewal);
+            sqlx::query(
+                "UPDATE proxies SET provider_meta_json = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(serde_json::to_string(&meta)?)
+            .bind(&now)
+            .bind(&pid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Upserts active proxies synced from an upstream provider API (e.g. ShardX).
+    /// Seamlessly links already-imported proxies matching by `(host, port | alt_port)` without breaking slots/tags.
+    pub async fn sync_provider_proxies(
+        &self,
+        provider_id: &str,
+        items: &[ProviderProxySyncItem],
+        default_max_slots: i64,
+    ) -> Result<ProviderSyncReport> {
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut new_proxy_ids = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let now = Utc::now().to_rfc3339();
+
+        for item in items {
+            let fingerprint = compute_endpoint_fingerprint(
+                item.protocol,
+                &item.host,
+                item.port,
+                item.username.as_deref(),
+                item.password.as_deref(),
+            );
+
+            // Try matching: 1) fingerprint, 2) same host + primary port, 3) same host + alt_port (e.g. imported via HTTP, synced via SOCKS or vice versa)
+            let existing: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT id, label, status FROM proxies WHERE endpoint_fingerprint = ? LIMIT 1",
+            )
+            .bind(&fingerprint)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            let existing = match existing {
+                Some(hit) => Some(hit),
+                None => {
+                    let alt = item.alt_port.unwrap_or(item.port);
+                    sqlx::query_as(
+                        "SELECT id, label, status FROM proxies WHERE LOWER(host) = LOWER(?) AND (port = ? OR port = ?) LIMIT 1",
+                    )
+                    .bind(&item.host)
+                    .bind(i64::from(item.port))
+                    .bind(i64::from(alt))
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+            };
+
+            let (creds_enc, has_auth) = match (&item.username, &item.password) {
+                (Some(u), p) if !u.is_empty() => {
+                    let payload = serde_json::to_string(&ProxyCredentials {
+                        username: u.clone(),
+                        password: p.clone().unwrap_or_default(),
+                    })?;
+                    (Some(self.vault.encrypt(&payload)?), 1i64)
+                }
+                _ => (None, 0i64),
+            };
+            let expires_str = item.expires_at.map(|d| d.to_rfc3339());
+            let meta_json = serde_json::to_string(&item.meta)?;
+
+            if let Some((existing_id, _existing_label, existing_status)) = existing {
+                // Preserve existing del_np if upstream API didn't explicitly return it (ShardX active list doesn't include del_np flag).
+                let prev_meta_raw: Option<(String,)> =
+                    sqlx::query_as("SELECT provider_meta_json FROM proxies WHERE id = ?")
+                        .bind(&existing_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                let mut merged_meta = item.meta.clone();
+                if let Some((raw,)) = prev_meta_raw {
+                    if let Ok(prev_meta) = serde_json::from_str::<ProxyProviderMeta>(&raw) {
+                        if prev_meta.del_np && !merged_meta.del_np {
+                            merged_meta.del_np = true;
+                        }
+                    }
+                }
+                let merged_meta_json = serde_json::to_string(&merged_meta)?;
+
+                // Re-activate if it was previously marked expired and is now renewed at provider.
+                let next_status = if existing_status == "expired" {
+                    "active"
+                } else {
+                    existing_status.as_str()
+                };
+
+                sqlx::query(
+                    r#"UPDATE proxies SET
+                        creds_enc = ?, has_auth = ?, expires_at = ?,
+                        provider_id = ?, provider_order_id = ?, provider_meta_json = ?,
+                        status = ?, updated_at = ?
+                       WHERE id = ?"#,
+                )
+                .bind(creds_enc)
+                .bind(has_auth)
+                .bind(&expires_str)
+                .bind(provider_id)
+                .bind(item.order_id)
+                .bind(&merged_meta_json)
+                .bind(next_status)
+                .bind(&now)
+                .bind(&existing_id)
+                .execute(&self.pool)
+                .await?;
+
+                for tag in &item.tags {
+                    let clean = tag.trim().to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        sqlx::query("INSERT OR IGNORE INTO proxy_tags (proxy_id, tag) VALUES (?, ?)")
+                            .bind(&existing_id)
+                            .bind(clean)
+                            .execute(&self.pool)
+                            .await?;
+                    }
+                }
+                seen_ids.insert(existing_id);
+                updated += 1;
+            } else {
+                let id = format!(
+                    "prx_{}",
+                    ulid::Ulid::new().to_string().to_ascii_lowercase()
+                );
+                sqlx::query(
+                    r#"INSERT INTO proxies (
+                        id, label, kind, protocol, host, port, creds_enc, has_auth,
+                        endpoint_fingerprint, max_slots, expires_at,
+                        provider_id, provider_order_id, provider_meta_json,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)"#,
+                )
+                .bind(&id)
+                .bind(&item.label)
+                .bind(item.kind.as_str())
+                .bind(item.protocol.as_str())
+                .bind(&item.host)
+                .bind(i64::from(item.port))
+                .bind(creds_enc)
+                .bind(has_auth)
+                .bind(&fingerprint)
+                .bind(default_max_slots.max(1))
+                .bind(&expires_str)
+                .bind(provider_id)
+                .bind(item.order_id)
+                .bind(&meta_json)
+                .bind(&now)
+                .bind(&now)
+                .execute(&self.pool)
+                .await?;
+
+                for tag in &item.tags {
+                    let clean = tag.trim().to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        sqlx::query("INSERT OR IGNORE INTO proxy_tags (proxy_id, tag) VALUES (?, ?)")
+                            .bind(&id)
+                            .bind(clean)
+                            .execute(&self.pool)
+                            .await?;
+                    }
+                }
+                seen_ids.insert(id.clone());
+                new_proxy_ids.push(id);
+                imported += 1;
+            }
+        }
+
+        // Any proxy previously linked to this provider that disappeared from the active list -> mark expired.
+        let linked_rows: Vec<(String, String, String, i64, String)> = sqlx::query_as(
+            "SELECT id, label, host, port, status FROM proxies WHERE provider_id = ?",
+        )
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let slot_counts = self.load_proxy_slot_counts().await?;
+        let mut expired = 0usize;
+        for (pid, label, host, port, status) in linked_rows {
+            if !seen_ids.contains(&pid) && status != "expired" && status != "disabled" {
+                sqlx::query("UPDATE proxies SET status = 'expired', updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(&pid)
+                    .execute(&self.pool)
+                    .await?;
+                expired += 1;
+                if *slot_counts.get(&pid).unwrap_or(&0) > 0 {
+                    self.create_alert(
+                        "expired",
+                        AlertSeverity::Critical,
+                        Some(&pid),
+                        None,
+                        None,
+                        &format!(
+                            "Provider proxy '{}' ({}:{}) is no longer active at provider — swap bound slots",
+                            label, host, port
+                        ),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if imported > 0 || expired > 0 {
+            self.record_event(
+                "provider_synced",
+                None,
+                None,
+                None,
+                &format!(
+                    "Synced provider {}: {} imported, {} updated, {} expired",
+                    provider_id, imported, updated, expired
+                ),
+            )
+            .await?;
+        }
+
+        Ok(ProviderSyncReport {
+            imported,
+            updated,
+            expired,
+            total_active: seen_ids.len(),
+            new_proxy_ids,
+        })
+    }
+}
+
+fn parse_provider_meta(raw: &str, has_provider: bool) -> Option<ProxyProviderMeta> {
+    if !has_provider && (raw.is_empty() || raw == "{}") {
+        return None;
+    }
+    let meta: ProxyProviderMeta = serde_json::from_str(raw).ok()?;
+    if meta.order_id.is_none()
+        && meta.provider_kind.is_none()
+        && meta.p0f_signature.is_none()
+        && !meta.del_np
+    {
+        None
+    } else {
+        Some(meta)
+    }
 }
 
 fn ipv4_slash24(ip: &str) -> Option<String> {
@@ -1277,5 +1795,114 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
                 .context("failed to run SQLite migrations after checksum sync")
         }
         Err(e) => Err(e).context("failed to run SQLite migrations"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_bulk_proxies;
+
+    #[tokio::test]
+    async fn provider_crud_and_sync_links_existing_manual_proxies() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([7u8; 32]))
+            .await
+            .unwrap();
+
+        // 1. User manually imports a proxy first (like before connecting ShardX API).
+        let parsed = parse_bulk_proxies(
+            "http://u1:p1@198.51.100.10:41000 #my-tag",
+            ProxyProtocol::Http,
+            ProxyKind::StaticIsp,
+            &[],
+        );
+        store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+
+        // 2. User configures ShardX provider (API key stored encrypted).
+        let prov = store
+            .upsert_provider("ShardX", "shardx", Some("sk_test_secret_123"), ProxyProtocol::Http, true)
+            .await
+            .unwrap();
+        assert!(prov.has_credentials);
+        assert!(prov.sync_enabled);
+        let secret = store.get_provider_secret(&prov.id).await.unwrap().unwrap();
+        assert_eq!(secret.api_key, "sk_test_secret_123");
+
+        // 3. Sync returns the existing IP + one new IP.
+        let exp = Utc::now() + chrono::Duration::days(28);
+        let rep = store
+            .sync_provider_proxies(
+                &prov.id,
+                &[
+                    ProviderProxySyncItem {
+                        protocol: ProxyProtocol::Http,
+                        kind: ProxyKind::StaticIsp,
+                        host: "198.51.100.10".into(),
+                        port: 41000,
+                        alt_port: Some(41001),
+                        username: Some("u1".into()),
+                        password: Some("p1_rotated".into()),
+                        expires_at: Some(exp),
+                        order_id: Some(777),
+                        label: "198.51.100.10:41000".into(),
+                        tags: vec!["shardx".into()],
+                        meta: ProxyProviderMeta {
+                            provider_kind: Some("shardx".into()),
+                            provider_name: Some("ShardX".into()),
+                            order_id: Some(777),
+                            product_name: Some("ISP Proxy".into()),
+                            order_tag: Some("eu-isp".into()),
+                            auto_renewal: Some(true),
+                            del_np: false,
+                            p0f_signature: Some("win11".into()),
+                            http_port: Some(41000),
+                            socks_port: Some(41001),
+                        },
+                    },
+                    ProviderProxySyncItem {
+                        protocol: ProxyProtocol::Http,
+                        kind: ProxyKind::StaticIsp,
+                        host: "198.51.100.11".into(),
+                        port: 41002,
+                        alt_port: Some(41003),
+                        username: Some("u2".into()),
+                        password: Some("p2".into()),
+                        expires_at: Some(exp),
+                        order_id: Some(777),
+                        label: "198.51.100.11:41002".into(),
+                        tags: vec!["shardx".into()],
+                        meta: ProxyProviderMeta {
+                            provider_kind: Some("shardx".into()),
+                            provider_name: Some("ShardX".into()),
+                            order_id: Some(777),
+                            product_name: Some("ISP Proxy".into()),
+                            order_tag: None,
+                            auto_renewal: Some(true),
+                            del_np: false,
+                            p0f_signature: None,
+                            http_port: Some(41002),
+                            socks_port: Some(41003),
+                        },
+                    },
+                ],
+                4,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rep.updated, 1);
+        assert_eq!(rep.imported, 1);
+        assert_eq!(rep.expired, 0);
+
+        let proxies = store.list_proxies().await.unwrap();
+        assert_eq!(proxies.len(), 2);
+        let linked = proxies.iter().find(|p| p.host == "198.51.100.10").unwrap();
+        assert_eq!(linked.provider_id.as_deref(), Some(prov.id.as_str()));
+        assert!(linked.tags.contains(&"my-tag".to_string()));
+        assert!(linked.tags.contains(&"shardx".to_string()));
+        assert_eq!(
+            linked.provider_meta.as_ref().and_then(|m| m.p0f_signature.as_deref()),
+            Some("win11")
+        );
     }
 }

@@ -5,10 +5,12 @@ import type {
   FeedsStatus,
   ImportPreviewItem,
   ProjectView,
+  ProviderView,
   ProxyKind,
   ProxyProtocol,
   ProxyView,
   RevealedProxySecret,
+  ShardXCachedState,
   SlotView,
   SummaryResponse,
   SwapPreviewItem,
@@ -126,4 +128,51 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' }),
   listActivity: (limit = 100) => apiFetch<{ events: EventLogEntry[] }>(`/activity?limit=${limit}`),
   refreshFeeds: () => apiFetch<FeedsStatus>('/feeds/refresh', { method: 'POST' }),
+
+  // Providers & ShardX Cloud API
+  listProviders: () => apiFetch<{ providers: ProviderView[] }>('/providers'),
+  upsertShardXProvider: (body: {
+    name?: string;
+    api_key?: string;
+    preferred_protocol: ProxyProtocol;
+    sync_enabled: boolean;
+    sync_now: boolean;
+  }) =>
+    apiFetch<{
+      provider: ProviderView;
+      sync_report?: {
+        imported: number;
+        updated: number;
+        expired: number;
+        total_active: number;
+      } | null;
+    }>('/providers/shardx', { method: 'POST', body: JSON.stringify(body) }),
+  deleteProvider: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  syncProvider: (id: string) =>
+    apiFetch<{
+      provider: ProviderView;
+      state: ShardXCachedState;
+      report: { imported: number; updated: number; expired: number; total_active: number };
+    }>(`/providers/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+  setShardXDelNp: (proxyId: string, value: boolean) =>
+    apiFetch<{ ok: boolean; del_np: boolean; message: string }>(
+      `/proxies/${encodeURIComponent(proxyId)}/shardx/del-np`,
+      { method: 'POST', body: JSON.stringify({ value }) }
+    ),
+  setShardXSignature: (proxyId: string, signature: string) =>
+    apiFetch<{ ok: boolean; signature: string; message: string }>(
+      `/proxies/${encodeURIComponent(proxyId)}/shardx/signature`,
+      { method: 'POST', body: JSON.stringify({ signature }) }
+    ),
+  setShardXOrderAutoRenewal: (providerId: string, orderId: number, auto_renewal: boolean) =>
+    apiFetch<{ ok: boolean; auto_renewal: boolean; message: string }>(
+      `/providers/${encodeURIComponent(providerId)}/shardx/orders/${orderId}/auto-renewal`,
+      { method: 'POST', body: JSON.stringify({ auto_renewal }) }
+    ),
+  renewShardXOrder: (providerId: string, orderId: number) =>
+    apiFetch<{ ok: boolean; message: string }>(
+      `/providers/${encodeURIComponent(providerId)}/shardx/orders/${orderId}/renew`,
+      { method: 'POST' }
+    ),
 };

@@ -248,6 +248,47 @@ pub struct DomainHealthView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Provider-managed metadata cached from upstream cloud provider APIs (e.g., ShardX).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProxyProviderMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_renewal: Option<bool>,
+    #[serde(default)]
+    pub del_np: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p0f_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_port: Option<u16>,
+}
+
+/// Public API / UI representation of a configured provider (NEVER returns plaintext API keys).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderView {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub has_credentials: bool,
+    pub preferred_protocol: ProxyProtocol,
+    pub balance_cache: Option<serde_json::Value>,
+    pub sync_enabled: bool,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub proxies_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Public API / UI representation of a proxy — NEVER includes raw password or rotation URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyView {
@@ -264,6 +305,8 @@ pub struct ProxyView {
     pub max_slots: i64,
     pub active_slots_count: i64,
     pub expires_at: Option<DateTime<Utc>>,
+    pub provider_id: Option<String>,
+    pub provider_meta: Option<ProxyProviderMeta>,
     pub status: ProxyStatus,
     pub notes: String,
     pub bytes_in: i64,

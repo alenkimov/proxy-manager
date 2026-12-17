@@ -4,9 +4,9 @@ import {
   ArrowLeftRight,
   ArrowUp,
   Ban,
-  CalendarClock,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Columns3,
   Copy,
   Download,
@@ -16,6 +16,7 @@ import {
   RotateCw,
   Search,
   ShieldAlert,
+  SlidersHorizontal,
   Tag,
   Trash2,
   X,
@@ -61,7 +62,7 @@ const DEFAULT_COLUMNS: Record<ColumnKey, boolean> = {
   slots: true,
   tags: true,
   domains: true,
-  expires: true,
+  expires: false,
 };
 
 const COLUMN_LABELS: Record<ColumnKey, string> = {
@@ -145,10 +146,10 @@ export function ProxiesView({
     }
   };
 
-  // Persisted column visibility
+  // Persisted column visibility (v2: expires hidden by default — auto-synced via provider API)
   const [columns, setColumns] = useState<Record<ColumnKey, boolean>>(() => {
     try {
-      const saved = localStorage.getItem('pm_visible_cols_v1');
+      const saved = localStorage.getItem('pm_visible_cols_v2');
       if (saved) return { ...DEFAULT_COLUMNS, ...JSON.parse(saved) };
     } catch {
       // ignore
@@ -161,7 +162,7 @@ export function ProxiesView({
     setColumns((prev) => {
       const next = { ...prev, [key]: !prev[key] };
       try {
-        localStorage.setItem('pm_visible_cols_v1', JSON.stringify(next));
+        localStorage.setItem('pm_visible_cols_v2', JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -189,7 +190,6 @@ export function ProxiesView({
   const [importKind, setImportKind] = useState<ProxyKind>('static_dc');
   const [importTags, setImportTags] = useState('');
   const [importMaxSlots, setImportMaxSlots] = useState(4);
-  const [importExpiry, setImportExpiry] = useState('');
   const [importAutoCheck, setImportAutoCheck] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -207,7 +207,6 @@ export function ProxiesView({
   const [bulkTagOpen, setBulkTagOpen] = useState(false);
   const [bulkTagInput, setBulkTagInput] = useState('');
   const [bulkMetaOpen, setBulkMetaOpen] = useState(false);
-  const [bulkMetaExpiry, setBulkMetaExpiry] = useState('');
   const [bulkMetaSlots, setBulkMetaSlots] = useState('');
 
   // Clear per-row checking spinner once SSE progress arrives
@@ -553,13 +552,6 @@ export function ProxiesView({
     onRefresh();
   };
 
-  const setQuickExpiry30d = async (proxy: ProxyView) => {
-    const target = new Date(Date.now() + 30 * 86400_000).toISOString();
-    await api.patchProxy(proxy.id, { expires_at: target });
-    onToast(`Срок +30д установлен для ${proxy.label}`);
-    onRefresh();
-  };
-
   const handleBulkDelete = async () => {
     const ids = Array.from(selected);
     for (const id of ids) {
@@ -592,18 +584,24 @@ export function ProxiesView({
 
   const handleBulkMetaApply = async () => {
     const ids = Array.from(selected);
-    const patch: Record<string, unknown> = {};
-    if (bulkMetaExpiry) patch.expires_at = new Date(bulkMetaExpiry).toISOString();
     const maxS = parseInt(bulkMetaSlots, 10);
-    if (Number.isFinite(maxS) && maxS >= 1) patch.max_slots = maxS;
-    if (Object.keys(patch).length === 0) return;
+    if (!Number.isFinite(maxS) || maxS < 1) return;
     for (const id of ids) {
-      await api.patchProxy(id, patch);
+      await api.patchProxy(id, { max_slots: maxS });
     }
     setBulkMetaOpen(false);
-    setBulkMetaExpiry('');
     setBulkMetaSlots('');
-    onToast(`Обновлено прокси: ${ids.length}`);
+    onToast(`Лимит слотов обновлён (${ids.length})`);
+    onRefresh();
+  };
+
+  const handleBulkClearExpiry = async () => {
+    const ids = Array.from(selected);
+    for (const id of ids) {
+      await api.patchProxy(id, { expires_at: null });
+    }
+    setBulkMetaOpen(false);
+    onToast(`Срок сброшен у ${ids.length} прокси`);
     onRefresh();
   };
 
@@ -627,7 +625,7 @@ export function ProxiesView({
           .map((s) => s.trim())
           .filter(Boolean),
         max_slots: importMaxSlots,
-        expires_at: importExpiry ? new Date(importExpiry).toISOString() : null,
+        expires_at: null,
         dry_run: false,
         auto_check: importAutoCheck,
       });
@@ -1041,6 +1039,24 @@ export function ProxiesView({
                                             mob
                                           </span>
                                         )}
+                                        {p.provider_meta?.del_np && (
+                                          <span
+                                            className="pill pill-red"
+                                            style={{ fontSize: 10 }}
+                                            title="ShardX: помечен не продлевать (del-np)"
+                                          >
+                                            del-np
+                                          </span>
+                                        )}
+                                        {p.provider_meta?.p0f_signature && (
+                                          <span
+                                            className="pill mono"
+                                            style={{ fontSize: 10 }}
+                                            title={`TCP / p0f отпечаток ОС: ${p.provider_meta.p0f_signature}`}
+                                          >
+                                            {p.provider_meta.p0f_signature}
+                                          </span>
+                                        )}
                                       </div>
                                       {hasCustomLabel && (
                                         <div className="mono muted" style={{ fontSize: 11 }}>
@@ -1316,32 +1332,31 @@ export function ProxiesView({
                                 )}
 
                                 {columns.expires && (
-                                  <td
-                                    className="mono sec"
-                                    style={{ fontSize: 11.5 }}
-                                    onClick={(e) => {
-                                      if (!p.expires_at) e.stopPropagation();
-                                    }}
-                                  >
+                                  <td className="mono sec" style={{ fontSize: 11.5 }}>
                                     {p.expires_at ? (
-                                      <span
-                                        style={{
-                                          color: isExpiringSoon(p.expires_at)
-                                            ? 'var(--amber)'
-                                            : undefined,
-                                        }}
-                                      >
-                                        {formatExpiry(p.expires_at)}
-                                      </span>
+                                      <div className="row-flex" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                                        <span
+                                          style={{
+                                            color:
+                                              p.provider_meta?.del_np
+                                                ? 'var(--red)'
+                                                : !p.provider_meta?.auto_renewal &&
+                                                  isExpiringSoon(p.expires_at)
+                                                ? 'var(--amber)'
+                                                : undefined,
+                                          }}
+                                          title={new Date(p.expires_at).toLocaleString()}
+                                        >
+                                          {formatExpiry(p.expires_at)}
+                                        </span>
+                                        {p.provider_meta?.auto_renewal && !p.provider_meta?.del_np && (
+                                          <span className="muted" style={{ fontSize: 10 }} title="Автопродление включено">
+                                            auto
+                                          </span>
+                                        )}
+                                      </div>
                                     ) : (
-                                      <button
-                                        type="button"
-                                        className="hover-add-btn mono"
-                                        title="Быстро поставить срок +30 дней"
-                                        onClick={() => setQuickExpiry30d(p)}
-                                      >
-                                        +30д
-                                      </button>
+                                      <span className="muted">—</span>
                                     )}
                                   </td>
                                 )}
@@ -1425,7 +1440,7 @@ export function ProxiesView({
                 <Tag size={12} /> Теги
               </button>
               <button type="button" className="btn btn-xs" onClick={() => setBulkMetaOpen(true)}>
-                <CalendarClock size={12} /> Срок / Лимит
+                <SlidersHorizontal size={12} /> Лимит слотов
               </button>
               <button type="button" className="btn btn-xs" onClick={handleBulkExport}>
                 <Download size={12} /> Экспорт
@@ -1656,15 +1671,6 @@ export function ProxiesView({
               onChange={(e) => setImportMaxSlots(Number(e.target.value) || 1)}
             />
           </div>
-          <div className="field">
-            <label>Истекает</label>
-            <input
-              className="input"
-              type="datetime-local"
-              value={importExpiry}
-              onChange={(e) => setImportExpiry(e.target.value)}
-            />
-          </div>
         </div>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
           <input
@@ -1704,58 +1710,43 @@ export function ProxiesView({
         </div>
       </ModalDialog>
 
-      {/* Bulk Expiry / Max Slots Modal */}
+      {/* Bulk Max Slots / Clear Expiry Modal */}
       <ModalDialog
         open={bulkMetaOpen}
-        title={`Срок и лимит для ${selected.size} прокси`}
+        title={`Лимит слотов для ${selected.size} прокси`}
         onClose={() => setBulkMetaOpen(false)}
         footer={
           <>
+            <button type="button" className="btn" onClick={handleBulkClearExpiry}>
+              Сбросить срок
+            </button>
+            <div style={{ flex: 1 }} />
             <button type="button" className="btn" onClick={() => setBulkMetaOpen(false)}>
               Отмена
             </button>
-            <button type="button" className="btn btn-primary" onClick={handleBulkMetaApply}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!bulkMetaSlots.trim()}
+              onClick={handleBulkMetaApply}
+            >
               Применить
             </button>
           </>
         }
       >
-        <div className="form-grid">
-          <div className="field">
-            <label>Дата истечения</label>
-            <input
-              className="input"
-              type="datetime-local"
-              value={bulkMetaExpiry}
-              onChange={(e) => setBulkMetaExpiry(e.target.value)}
-            />
-            <div className="row-flex" style={{ marginTop: 4 }}>
-              {[7, 30, 90].map((days) => (
-                <button
-                  key={days}
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() =>
-                    setBulkMetaExpiry(new Date(Date.now() + days * 86400_000).toISOString().slice(0, 16))
-                  }
-                >
-                  +{days}д
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="field">
-            <label>Лимит слотов (1..N, опционально)</label>
-            <input
-              className="input mono"
-              type="number"
-              min={1}
-              max={100}
-              placeholder="не менять"
-              value={bulkMetaSlots}
-              onChange={(e) => setBulkMetaSlots(e.target.value)}
-            />
-          </div>
+        <div className="field">
+          <label>Максимум слотов на один прокси (1..N)</label>
+          <input
+            className="input mono"
+            type="number"
+            min={1}
+            max={100}
+            autoFocus
+            placeholder="например, 4"
+            value={bulkMetaSlots}
+            onChange={(e) => setBulkMetaSlots(e.target.value)}
+          />
         </div>
       </ModalDialog>
 
@@ -1919,6 +1910,8 @@ function ProxyInspectorDrawer({
   const [rotUrl, setRotUrl] = useState('');
   const [banDomain, setBanDomain] = useState('');
   const [banTtl, setBanTtl] = useState('30');
+  const [p0fChoice, setP0fChoice] = useState(proxy.provider_meta?.p0f_signature ?? 'win11');
+  const [shardxBusy, setShardxBusy] = useState(false);
 
   useEffect(() => {
     setLabel(proxy.label);
@@ -1927,7 +1920,50 @@ function ProxyInspectorDrawer({
     setStatus(proxy.status);
     setExpires(proxy.expires_at ? proxy.expires_at.slice(0, 16) : '');
     setRotUrl('');
+    setP0fChoice(proxy.provider_meta?.p0f_signature ?? 'win11');
   }, [proxy]);
+
+  const clearExpiryNow = async () => {
+    setExpires('');
+    try {
+      await api.patchProxy(proxy.id, { expires_at: null });
+      onToast('Срок сброшен');
+      onRefresh();
+    } catch (e) {
+      onToast(`Ошибка: ${(e as Error).message}`);
+    }
+  };
+
+  const handleShardXDelNp = async () => {
+    setShardxBusy(true);
+    const nextVal = !Boolean(proxy.provider_meta?.del_np);
+    try {
+      await api.setShardXDelNp(proxy.id, nextVal);
+      onToast(
+        nextVal
+          ? `ShardX: IP ${proxy.host} не будет продлеваться (del-np)`
+          : `ShardX: снята пометка del-np для ${proxy.host}`
+      );
+      onRefresh();
+    } catch (e) {
+      onToast(`ShardX ошибка: ${(e as Error).message}`);
+    } finally {
+      setShardxBusy(false);
+    }
+  };
+
+  const handleShardXSignature = async () => {
+    setShardxBusy(true);
+    try {
+      await api.setShardXSignature(proxy.id, p0fChoice);
+      onToast(`ShardX: p0f отпечаток ${p0fChoice} применён к ${proxy.host}`);
+      onRefresh();
+    } catch (e) {
+      onToast(`ShardX ошибка: ${(e as Error).message}`);
+    } finally {
+      setShardxBusy(false);
+    }
+  };
 
   const saveEdit = async () => {
     try {
@@ -2062,6 +2098,85 @@ function ProxyInspectorDrawer({
             <div style={{ fontSize: 11.5, color: 'var(--red)' }}>{proxy.intel.last_error}</div>
           )}
         </div>
+
+        {/* ShardX Cloud Controls (shown automatically for ShardX-synced proxies) */}
+        {proxy.provider_meta?.provider_kind === 'shardx' && proxy.provider_meta.order_id != null && (
+          <div className="insp-section">
+            <div className="insp-title">
+              <span className="row-flex" style={{ gap: 5 }}>
+                <Cloud size={12} /> ShardX Cloud
+              </span>
+              <span className="mono muted">#{proxy.provider_meta.order_id}</span>
+            </div>
+            <div className="kv-grid">
+              <div className="kv-item">
+                <span className="kv-label">Продукт</span>
+                <span className="kv-val">{proxy.provider_meta.product_name ?? 'DC / ISP'}</span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-label">Автопродление</span>
+                <span className="kv-val">
+                  {proxy.provider_meta.del_np ? (
+                    <span className="pill pill-red">Не продлевать</span>
+                  ) : proxy.provider_meta.auto_renewal ? (
+                    <span className="pill pill-green">Вкл</span>
+                  ) : (
+                    <span className="muted">Выкл</span>
+                  )}
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-label">Оплачено до</span>
+                <span className="kv-val mono">
+                  {proxy.expires_at ? new Date(proxy.expires_at).toLocaleDateString() : '—'}
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-label">TCP / p0f ОС</span>
+                <span className="kv-val mono">{proxy.provider_meta.p0f_signature ?? 'по умолч.'}</span>
+              </div>
+            </div>
+
+            <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 6, marginTop: 4 }}>
+              <select
+                className="select mono"
+                style={{ flex: 1, height: 28, fontSize: 12 }}
+                aria-label="TCP p0f OS signature"
+                value={p0fChoice}
+                onChange={(e) => setP0fChoice(e.target.value)}
+                disabled={shardxBusy}
+              >
+                <option value="win11">win11 (Windows 11)</option>
+                <option value="win10">win10 (Windows 10)</option>
+                <option value="macos">macos (macOS)</option>
+                <option value="ios">ios (iOS)</option>
+                <option value="android">android (Android)</option>
+                <option value="linux">linux (Linux)</option>
+              </select>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={shardxBusy}
+                onClick={handleShardXSignature}
+                title="Требует активного аддона p0f_slots в заказе ShardX"
+              >
+                Задать p0f
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={`btn btn-xs ${proxy.provider_meta.del_np ? '' : 'btn-danger'}`}
+              style={{ width: '100%', justifyContent: 'center' }}
+              disabled={shardxBusy}
+              onClick={handleShardXDelNp}
+            >
+              {proxy.provider_meta.del_np
+                ? 'Отменить del-np (продлевать снова)'
+                : 'Не продлевать этот IP (del-np)'}
+            </button>
+          </div>
+        )}
 
         <div className="insp-section">
           <div className="insp-title">
@@ -2218,13 +2333,26 @@ function ProxyInspectorDrawer({
             <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
           </div>
           <div className="field">
-            <label>Истекает</label>
-            <input
-              className="input"
-              type="datetime-local"
-              value={expires}
-              onChange={(e) => setExpires(e.target.value)}
-            />
+            <label>Истекает {proxy.provider_id ? '(синхронизируется по API)' : '(опционально)'}</label>
+            <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 6 }}>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 0 }}
+                type="datetime-local"
+                value={expires}
+                onChange={(e) => setExpires(e.target.value)}
+              />
+              {expires && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  title="Сбросить срок"
+                  onClick={clearExpiryNow}
+                >
+                  <X size={12} /> Сбросить
+                </button>
+              )}
+            </div>
           </div>
           <div className="field">
             <label>Ссылка смены IP (если мобильный)</label>
