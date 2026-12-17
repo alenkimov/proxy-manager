@@ -91,6 +91,8 @@ pub struct ShardXCachedState {
     pub orders: Vec<ShardXOrderDetail>,
     pub residential: Vec<ShardXResidentialTraffic>,
     pub upcoming_auto_renewal_cents: i64,
+    #[serde(default)]
+    pub due_72h_auto_renewal_cents: i64,
     pub synced_at: DateTime<Utc>,
 }
 
@@ -433,6 +435,8 @@ impl ShardXClient {
         let mut detailed_orders = Vec::new();
         let mut sync_items = Vec::new();
         let mut upcoming_auto_renewal_cents = 0i64;
+        let mut due_72h_auto_renewal_cents = 0i64;
+        let horizon_72h = Utc::now() + chrono::Duration::hours(72);
 
         for ord in active_orders.iter().chain(on_hold_orders.iter()) {
             let is_on_hold = on_hold_orders.iter().any(|h| h.order_id == ord.order_id);
@@ -466,7 +470,13 @@ impl ShardXClient {
             };
 
             if detail.auto_renewal == Some(true) && detail.status == "active" {
-                upcoming_auto_renewal_cents += detail.renewal_price.max(detail.price_paid);
+                let renew_cost = detail.renewal_price.max(detail.price_paid);
+                upcoming_auto_renewal_cents += renew_cost;
+                if let Some(exp) = detail.expires_at.as_deref().and_then(parse_shardx_dt) {
+                    if exp <= horizon_72h {
+                        due_72h_auto_renewal_cents += renew_cost;
+                    }
+                }
             }
 
             // Pull active proxies for active DC/ISP orders (residential orders return 403/400 -> skip cleanly).
@@ -554,6 +564,7 @@ impl ShardXClient {
             orders: detailed_orders,
             residential,
             upcoming_auto_renewal_cents,
+            due_72h_auto_renewal_cents,
             synced_at: Utc::now(),
         };
 

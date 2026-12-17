@@ -1017,8 +1017,29 @@ impl Store {
         domain_key: Option<&str>,
         message: &str,
     ) -> Result<String> {
-        // Deduplicate identical unacknowledged alerts to avoid alert storms.
-        let existing: Option<(String,)> = sqlx::query_as(
+        let (id, _) = self
+            .create_alert_dedup(kind, severity, proxy_id, slot_id, domain_key, message, 24)
+            .await?;
+        Ok(id)
+    }
+
+    /// Creates an alert with smart anti-spam protection:
+    /// - If an unacknowledged alert with the same `(kind, proxy_id, slot_id, domain_key)` exists,
+    ///   updates its message in-place and returns `(id, false)` (no duplicate row, no toast spam).
+    /// - If the user already acknowledged an identical alert within `snooze_hours`, respects the Ack
+    ///   and returns `(id, false)` without reopening it.
+    pub async fn create_alert_dedup(
+        &self,
+        kind: &str,
+        severity: AlertSeverity,
+        proxy_id: Option<&str>,
+        slot_id: Option<&str>,
+        domain_key: Option<&str>,
+        message: &str,
+        snooze_hours: i64,
+    ) -> Result<(String, bool)> {
+        // 1. Deduplicate against active unacknowledged alert.
+        let existing_open: Option<(String,)> = sqlx::query_as(
             r#"SELECT id FROM alerts
                WHERE kind = ? AND acknowledged = 0
                  AND COALESCE(proxy_id, '') = COALESCE(?, '')
@@ -1033,8 +1054,42 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
 
-        if let Some((id,)) = existing {
-            return Ok(id);
+        if let Some((id,)) = existing_open {
+            sqlx::query("UPDATE alerts SET message = ?, severity = ? WHERE id = ?")
+                .bind(message)
+                .bind(severity.as_str())
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            return Ok((id, false));
+        }
+
+        // 2. Respect recent user Ack (snooze window) for identical alert message.
+        if snooze_hours > 0 {
+            let cutoff = (Utc::now() - chrono::Duration::hours(snooze_hours)).to_rfc3339();
+            let recent_ack: Option<(String,)> = sqlx::query_as(
+                r#"SELECT id FROM alerts
+                   WHERE kind = ? AND acknowledged = 1
+                     AND COALESCE(proxy_id, '') = COALESCE(?, '')
+                     AND COALESCE(slot_id, '') = COALESCE(?, '')
+                     AND COALESCE(domain_key, '') = COALESCE(?, '')
+                     AND message = ?
+                     AND created_at >= ?
+                   ORDER BY created_at DESC
+                   LIMIT 1"#,
+            )
+            .bind(kind)
+            .bind(proxy_id)
+            .bind(slot_id)
+            .bind(domain_key)
+            .bind(message)
+            .bind(&cutoff)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            if let Some((id,)) = recent_ack {
+                return Ok((id, false));
+            }
         }
 
         let id = format!("alt_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
@@ -1052,7 +1107,25 @@ impl Store {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
-        Ok(id)
+        Ok((id, true))
+    }
+
+    /// Auto-acknowledges open alerts of a given kind/domain once the condition clears (e.g. balance topped up).
+    pub async fn resolve_alerts_by_kind(
+        &self,
+        kind: &str,
+        domain_key: Option<&str>,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            r#"UPDATE alerts SET acknowledged = 1
+               WHERE kind = ? AND acknowledged = 0
+                 AND COALESCE(domain_key, '') = COALESCE(?, '')"#,
+        )
+        .bind(kind)
+        .bind(domain_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn list_alerts(&self, only_unacked: bool) -> Result<Vec<AlertView>> {
@@ -1909,5 +1982,45 @@ mod tests {
             linked.provider_meta.as_ref().and_then(|m| m.p0f_signature.as_deref()),
             Some("win11")
         );
+    }
+
+    #[tokio::test]
+    async fn alert_dedup_respects_ack_snooze_and_auto_resolves() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([9u8; 32]))
+            .await
+            .unwrap();
+
+        let (id1, created1) = store
+            .create_alert_dedup("low_balance", AlertSeverity::Warning, None, None, Some("shardx"), "low $1", 24)
+            .await
+            .unwrap();
+        assert!(created1);
+
+        // Second identical call while open does NOT create a duplicate.
+        let (id2, created2) = store
+            .create_alert_dedup("low_balance", AlertSeverity::Warning, None, None, Some("shardx"), "low $1", 24)
+            .await
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(id1, id2);
+
+        // User acknowledges -> identical alert within 24h snooze is NOT reopened!
+        store.acknowledge_alert(&id1).await.unwrap();
+        let (_, created3) = store
+            .create_alert_dedup("low_balance", AlertSeverity::Warning, None, None, Some("shardx"), "low $1", 24)
+            .await
+            .unwrap();
+        assert!(!created3);
+        assert_eq!(store.list_alerts(true).await.unwrap().len(), 0);
+
+        // Different message (e.g. balance dropped further) DOES notify, and resolve clears it.
+        let (_, created4) = store
+            .create_alert_dedup("low_balance", AlertSeverity::Warning, None, None, Some("shardx"), "low $5", 24)
+            .await
+            .unwrap();
+        assert!(created4);
+        assert_eq!(store.list_alerts(true).await.unwrap().len(), 1);
+        store.resolve_alerts_by_kind("low_balance", Some("shardx")).await.unwrap();
+        assert_eq!(store.list_alerts(true).await.unwrap().len(), 0);
     }
 }

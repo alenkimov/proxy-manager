@@ -206,31 +206,40 @@ impl AppState {
             .update_provider_sync_cache(provider_id, &cache_json)
             .await?;
 
-        // Alert if wallet balance cannot cover upcoming auto-renewals!
-        if cached.upcoming_auto_renewal_cents > 0
-            && cached.wallet_balance_cents < cached.upcoming_auto_renewal_cents
+        // Alert ONLY if wallet balance cannot cover auto-renewals actually due within the next 72 hours!
+        // Respects recent Ack (24h snooze) and auto-resolves once balance is sufficient or nothing is due soon.
+        if cached.due_72h_auto_renewal_cents > 0
+            && cached.wallet_balance_cents < cached.due_72h_auto_renewal_cents
         {
             let bal_usd = (cached.wallet_balance_cents as f64) / 100.0;
-            let need_usd = (cached.upcoming_auto_renewal_cents as f64) / 100.0;
+            let need_usd = (cached.due_72h_auto_renewal_cents as f64) / 100.0;
             let msg = format!(
-                "ShardX ({}): баланс ${:.2} меньше суммы автопродлений ${:.2}",
+                "ShardX ({}): баланс ${:.2} меньше ближайших списаний за 72ч (${:.2})",
                 cached.email, bal_usd, need_usd
             );
-            let _ = self
+            if let Ok((_, true)) = self
                 .store
-                .create_alert(
+                .create_alert_dedup(
                     "low_balance",
                     AlertSeverity::Warning,
                     None,
                     None,
                     Some("shardx"),
                     &msg,
+                    24,
                 )
+                .await
+            {
+                let _ = self.sse_tx.send(SseMessage::AlertCreated {
+                    kind: "low_balance".to_string(),
+                    message: msg,
+                });
+            }
+        } else {
+            let _ = self
+                .store
+                .resolve_alerts_by_kind("low_balance", Some("shardx"))
                 .await;
-            let _ = self.sse_tx.send(SseMessage::AlertCreated {
-                kind: "low_balance".to_string(),
-                message: msg,
-            });
         }
 
         let _ = self.reload_snapshot().await;
@@ -318,21 +327,24 @@ impl AppState {
                             "Runtime domain collision detected: slot {:?} accessed exclusive domain '{}' on shared proxy {}",
                             slot_id, domain_key, proxy_id
                         );
-                        let _ = state_ev
+                        if let Ok((_, true)) = state_ev
                             .store
-                            .create_alert(
+                            .create_alert_dedup(
                                 "domain_collision",
                                 AlertSeverity::Warning,
                                 Some(&proxy_id),
                                 slot_id.as_deref(),
                                 Some(&domain_key),
                                 &msg,
+                                24,
                             )
-                            .await;
-                        let _ = state_ev.sse_tx.send(SseMessage::AlertCreated {
-                            kind: "domain_collision".to_string(),
-                            message: msg,
-                        });
+                            .await
+                        {
+                            let _ = state_ev.sse_tx.send(SseMessage::AlertCreated {
+                                kind: "domain_collision".to_string(),
+                                message: msg,
+                            });
+                        }
                     }
                     DataPlaneEvent::TrafficClosed {
                         proxy_id,
