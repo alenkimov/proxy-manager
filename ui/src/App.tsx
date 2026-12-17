@@ -1,0 +1,318 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Copy, Hash, Layers, Server, Settings } from 'lucide-react';
+import { api } from './api';
+import { HealthAlertsView } from './components/HealthAlertsView';
+import { PrismLogo } from './components/PrismLogo';
+import { ProxiesView } from './components/ProxiesView';
+import { SettingsView } from './components/SettingsView';
+import { SlotsView } from './components/SlotsView';
+import type {
+  AlertView,
+  CheckProgressEvent,
+  EventLogEntry,
+  ProjectView,
+  ProxyView,
+  SlotView,
+  SummaryResponse,
+} from './types';
+
+type Tab = 'proxies' | 'slots' | 'health' | 'settings';
+
+export function App() {
+  const [tab, setTab] = useState<Tab>('proxies');
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [summary, setSummary] = useState<SummaryResponse | null>(null);
+  const [proxies, setProxies] = useState<ProxyView[]>([]);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [slots, setSlots] = useState<SlotView[]>([]);
+  const [alerts, setAlerts] = useState<AlertView[]>([]);
+  const [activity, setActivity] = useState<EventLogEntry[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [liveProgress, setLiveProgress] = useState<Record<string, CheckProgressEvent>>({});
+  const [checkBanner, setCheckBanner] = useState<{ completed: number; total: number } | null>(null);
+  const pendingRef = useRef<Map<string, CheckProgressEvent>>(new Map());
+  const rafRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [sum, prx, prj, sl, al, act] = await Promise.all([
+        api.getSummary(),
+        api.listProxies(),
+        api.listProjects(),
+        api.listSlots(),
+        api.listAlerts(false),
+        api.listActivity(80),
+      ]);
+      setSummary(sum);
+      setProxies(prx.proxies);
+      setProjects(prj.projects);
+      setSlots(sl.slots);
+      setAlerts(al.alerts);
+      setActivity(act.events);
+    } catch (e) {
+      showToast(`Нет связи с сервером: ${(e as Error).message}`);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    refreshAll();
+    const poll = setInterval(refreshAll, 15000);
+    return () => clearInterval(poll);
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const es = new EventSource('/api/v1/events');
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushRaf = () => {
+      rafRef.current = null;
+      if (pendingRef.current.size === 0) return;
+      const batch = Array.from(pendingRef.current.values());
+      pendingRef.current.clear();
+      setLiveProgress((prev) => {
+        const next = { ...prev };
+        let last: CheckProgressEvent | null = null;
+        for (const ev of batch) {
+          next[ev.proxy_id] = ev;
+          last = ev;
+        }
+        if (last) {
+          setCheckBanner(
+            last.completed >= last.total
+              ? null
+              : { completed: last.completed, total: last.total }
+          );
+        }
+        return next;
+      });
+    };
+
+    es.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'check_progress') {
+          const ev = msg as CheckProgressEvent & { type: string };
+          pendingRef.current.set(ev.proxy_id, ev);
+          if (rafRef.current === null) {
+            rafRef.current = requestAnimationFrame(flushRaf);
+          }
+          if (ev.completed >= ev.total) {
+            if (reloadTimer) clearTimeout(reloadTimer);
+            reloadTimer = setTimeout(() => {
+              setLiveProgress({});
+              refreshAll();
+            }, 350);
+          }
+        } else if (msg.type === 'data_changed' || msg.type === 'snapshot_updated') {
+          if (reloadTimer) clearTimeout(reloadTimer);
+          reloadTimer = setTimeout(refreshAll, 250);
+        } else if (msg.type === 'alert_created') {
+          showToast(`Алерт: ${msg.message}`);
+          refreshAll();
+        }
+      } catch {
+        // ignore heartbeat
+      }
+    };
+
+    return () => {
+      es.close();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (reloadTimer) clearTimeout(reloadTimer);
+    };
+  }, [refreshAll, showToast]);
+
+  const tagCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of proxies) {
+      for (const t of p.tags) {
+        map.set(t, (map.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [proxies]);
+
+  const s = summary?.summary;
+  const unacked = s?.unacknowledged_alerts ?? 0;
+  const dpDot =
+    (s?.dead_or_payment_proxies ?? 0) > 0
+      ? 'dot-red'
+      : (s?.degraded_proxies ?? 0) > 0 || unacked > 0
+      ? 'dot-amber'
+      : 'dot-green';
+
+  return (
+    <div className="workspace">
+      {/* Left Navigation Sidebar (Antigravity / ShardBrowser style) */}
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <PrismLogo size={22} />
+          <span className="sidebar-brand-title">proxy-manager</span>
+          <span className="sidebar-brand-ver mono">v0.1</span>
+        </div>
+
+        <nav className="sidebar-section" aria-label="Основная навигация">
+          <button
+            type="button"
+            className={`nav-item ${tab === 'proxies' && !activeTag ? 'active' : ''}`}
+            onClick={() => {
+              setTab('proxies');
+              setActiveTag(null);
+            }}
+          >
+            <Server size={15} />
+            <span>Прокси</span>
+            <span className="nav-count">{s?.total_proxies ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'slots' ? 'active' : ''}`}
+            onClick={() => setTab('slots')}
+          >
+            <Layers size={15} />
+            <span>Слоты и проекты</span>
+            <span className="nav-count">{s?.total_slots ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'health' ? 'active' : ''}`}
+            onClick={() => setTab('health')}
+          >
+            <Activity size={15} />
+            <span>Здоровье</span>
+            {unacked > 0 ? (
+              <span className="nav-alert-pill">{unacked}</span>
+            ) : (
+              <span className="nav-count">0</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
+            onClick={() => setTab('settings')}
+          >
+            <Settings size={15} />
+            <span>Базы и клиенты</span>
+          </button>
+        </nav>
+
+        {/* Quick Tag Views right in sidebar (Linear / ShardBrowser pattern) */}
+        {tagCounts.length > 0 && (
+          <div className="sidebar-tags">
+            <div className="sidebar-label">Теги пулов</div>
+            {tagCounts.map(([tag, count]) => (
+              <button
+                key={tag}
+                type="button"
+                className={`nav-item ${tab === 'proxies' && activeTag === tag ? 'active' : ''}`}
+                onClick={() => {
+                  setTab('proxies');
+                  setActiveTag(activeTag === tag ? null : tag);
+                }}
+              >
+                <Hash size={13} className="muted" />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tag}</span>
+                <span className="nav-count">{count}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Live Data Plane Footer (replaces 6 noisy KPI cards!) */}
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="dp-status-btn mono"
+            title="Скопировать адрес Data Plane"
+            onClick={() => {
+              const addr = summary?.proxy_bind ?? '127.0.0.1:1080';
+              navigator.clipboard.writeText(addr);
+              showToast(`Скопировано: ${addr}`);
+            }}
+          >
+            <span className={`dot ${dpDot}`} />
+            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {summary?.proxy_bind ?? '127.0.0.1:1080'}
+            </span>
+            <Copy size={11} className="muted" />
+          </button>
+          <div className="sidebar-metrics mono">
+            <span>
+              Live <strong>{s?.active_proxies ?? 0}/{s?.total_proxies ?? 0}</strong>
+            </span>
+            <span>
+              Tunnels <strong>{s?.active_tunnels ?? 0}</strong>
+            </span>
+            <span>
+              Failovers <strong>{s?.preflight_failovers_total ?? 0}</strong>
+            </span>
+            <span>
+              Traffic <strong>{formatBytes((s?.bytes_in_total ?? 0) + (s?.bytes_out_total ?? 0))}</strong>
+            </span>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Workspace */}
+      <main className="main-area">
+        {tab === 'proxies' && (
+          <ProxiesView
+            proxies={proxies}
+            slots={slots}
+            activeTag={activeTag}
+            onClearTag={() => setActiveTag(null)}
+            liveProgress={liveProgress}
+            checkBanner={checkBanner}
+            onRefresh={refreshAll}
+            onToast={showToast}
+          />
+        )}
+        {tab === 'slots' && (
+          <SlotsView
+            projects={projects}
+            slots={slots}
+            proxies={proxies}
+            onRefresh={refreshAll}
+            onToast={showToast}
+          />
+        )}
+        {tab === 'health' && (
+          <HealthAlertsView
+            alerts={alerts}
+            proxies={proxies}
+            activity={activity}
+            onRefresh={refreshAll}
+            onToast={showToast}
+          />
+        )}
+        {tab === 'settings' && (
+          <SettingsView summary={summary} onRefresh={refreshAll} onToast={showToast} />
+        )}
+      </main>
+
+      {toast && (
+        <div role="status" aria-live="polite" className="toast">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatBytes(b: number): string {
+  if (b < 1024) return `${b}B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)}K`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)}M`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)}G`;
+}

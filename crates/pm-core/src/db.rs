@@ -1,0 +1,1263 @@
+use crate::crypto::{SecretVault, generate_slot_token, hash_token_hex};
+use crate::models::{
+    AlertSeverity, AlertView, DomainHealthState, DomainHealthView, EventLogEntry, FailoverMode,
+    IsolationMode, ProjectView, ProxyCredentials, ProxyIntelView, ProxyKind, ProxyProtocol,
+    ProxyStatus, ProxyView, RevealedProxySecret, SlotDomainOverrideView, SlotView, make_slot_id,
+    normalize_domain_key,
+};
+use crate::parser::{ParsedProxyLine, format_proxy_url};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::str::FromStr;
+
+#[derive(Clone)]
+pub struct Store {
+    pub pool: SqlitePool,
+    pub vault: SecretVault,
+    pub proxy_listen_display: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawProxyRecord {
+    pub id: String,
+    pub label: String,
+    pub kind: ProxyKind,
+    pub protocol: ProxyProtocol,
+    pub host: String,
+    pub port: u16,
+    pub credentials: Option<ProxyCredentials>,
+    pub rotation_url: Option<String>,
+    pub rotation_cooldown_sec: i64,
+    pub last_rotated_at: Option<DateTime<Utc>>,
+    pub max_slots: i64,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub status: ProxyStatus,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyPatch {
+    pub label: Option<String>,
+    pub kind: Option<ProxyKind>,
+    pub max_slots: Option<i64>,
+    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub status: Option<ProxyStatus>,
+    pub notes: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub rotation_url: Option<Option<String>>,
+    pub rotation_cooldown_sec: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateProjectInput {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub declared_domains: Vec<String>,
+    #[serde(default)]
+    pub exclusive_domains: Vec<String>,
+    #[serde(default = "default_one")]
+    pub default_max_accounts_per_proxy: i64,
+    #[serde(default)]
+    pub allow_direct_credentials: bool,
+}
+
+fn default_one() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkImportReport {
+    pub imported: usize,
+    pub updated: usize,
+    pub skipped_duplicates: usize,
+    pub proxy_ids: Vec<String>,
+}
+
+impl Store {
+    pub async fn connect(
+        db_path: &Path,
+        vault: SecretVault,
+        proxy_listen_display: String,
+    ) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        }
+        let url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+        let opts = SqliteConnectOptions::from_str(&url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await
+            .context("failed to open SQLite database")?;
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("failed to run SQLite migrations")?;
+
+        let store = Self {
+            pool,
+            vault,
+            proxy_listen_display,
+        };
+        store.ensure_default_project().await?;
+        Ok(store)
+    }
+
+    pub async fn connect_in_memory(vault: SecretVault) -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let store = Self {
+            pool,
+            vault,
+            proxy_listen_display: "127.0.0.1:1080".to_string(),
+        };
+        store.ensure_default_project().await?;
+        Ok(store)
+    }
+
+    async fn ensure_default_project(&self) -> Result<()> {
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM projects WHERE slug = 'default'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if existing.is_none() {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                r#"INSERT INTO projects (id, slug, name, declared_domains_json, exclusive_domains_json, default_max_accounts_per_proxy, allow_direct_credentials, created_at, updated_at)
+                   VALUES (?, 'default', 'Default Project', '[]', '[]', 1, 0, ?, ?)"#,
+            )
+            .bind(format!("prj_{}", ulid::Ulid::new().to_string().to_ascii_lowercase()))
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn import_proxies(
+        &self,
+        items: &[ParsedProxyLine],
+        max_slots: i64,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<BulkImportReport> {
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut skipped_duplicates = 0usize;
+        let mut proxy_ids = Vec::with_capacity(items.len());
+        let now = Utc::now().to_rfc3339();
+        let expires_str = expires_at.map(|d| d.to_rfc3339());
+
+        for item in items {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM proxies WHERE endpoint_fingerprint = ?",
+            )
+            .bind(&item.fingerprint)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            if let Some((existing_id,)) = existing {
+                // Upsert tags & rotation_url if newly provided without creating orphans.
+                let mut touched = false;
+                if let Some(ref rot) = item.rotation_url {
+                    let rot_enc = self.vault.encrypt(rot)?;
+                    sqlx::query(
+                        "UPDATE proxies SET rotation_url_enc = ?, has_rotation_url = 1, kind = 'mobile', updated_at = ? WHERE id = ?",
+                    )
+                    .bind(rot_enc)
+                    .bind(&now)
+                    .bind(&existing_id)
+                    .execute(&self.pool)
+                    .await?;
+                    touched = true;
+                }
+                for tag in &item.tags {
+                    let res = sqlx::query(
+                        "INSERT OR IGNORE INTO proxy_tags (proxy_id, tag) VALUES (?, ?)",
+                    )
+                    .bind(&existing_id)
+                    .bind(tag)
+                    .execute(&self.pool)
+                    .await?;
+                    if res.rows_affected() > 0 {
+                        touched = true;
+                    }
+                }
+                if touched {
+                    updated += 1;
+                } else {
+                    skipped_duplicates += 1;
+                }
+                proxy_ids.push(existing_id);
+                continue;
+            }
+
+            let id = format!("prx_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
+            let (creds_enc, has_auth) = match (&item.username, &item.password) {
+                (Some(u), p) if !u.is_empty() => {
+                    let payload = serde_json::to_string(&ProxyCredentials {
+                        username: u.clone(),
+                        password: p.clone().unwrap_or_default(),
+                    })?;
+                    (Some(self.vault.encrypt(&payload)?), 1i64)
+                }
+                _ => (None, 0i64),
+            };
+            let (rot_enc, has_rot) = match &item.rotation_url {
+                Some(url) if !url.is_empty() => (Some(self.vault.encrypt(url)?), 1i64),
+                _ => (None, 0i64),
+            };
+
+            sqlx::query(
+                r#"INSERT INTO proxies (
+                    id, label, kind, protocol, host, port, creds_enc, has_auth,
+                    endpoint_fingerprint, rotation_url_enc, has_rotation_url,
+                    max_slots, expires_at, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)"#,
+            )
+            .bind(&id)
+            .bind(&item.label)
+            .bind(item.kind.as_str())
+            .bind(item.protocol.as_str())
+            .bind(&item.host)
+            .bind(i64::from(item.port))
+            .bind(creds_enc)
+            .bind(has_auth)
+            .bind(&item.fingerprint)
+            .bind(rot_enc)
+            .bind(has_rot)
+            .bind(max_slots.max(1))
+            .bind(&expires_str)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+
+            for tag in &item.tags {
+                sqlx::query("INSERT OR IGNORE INTO proxy_tags (proxy_id, tag) VALUES (?, ?)")
+                    .bind(&id)
+                    .bind(tag)
+                    .execute(&self.pool)
+                    .await?;
+            }
+
+            imported += 1;
+            proxy_ids.push(id);
+        }
+
+        if imported > 0 {
+            self.record_event(
+                "proxies_imported",
+                None,
+                None,
+                None,
+                &format!("Imported {imported} proxies ({updated} updated, {skipped_duplicates} duplicates)"),
+            )
+            .await?;
+        }
+
+        Ok(BulkImportReport {
+            imported,
+            updated,
+            skipped_duplicates,
+            proxy_ids,
+        })
+    }
+
+    pub async fn list_proxies(&self) -> Result<Vec<ProxyView>> {
+        let rows = sqlx::query(
+            r#"SELECT id, label, kind, protocol, host, port, has_auth, has_rotation_url,
+                      rotation_cooldown_sec, last_rotated_at, max_slots, expires_at,
+                      status, notes, bytes_in, bytes_out, created_at, updated_at
+               FROM proxies ORDER BY created_at DESC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let tags_map = self.load_all_tags().await?;
+        let intel_map = self.load_all_intel().await?;
+        let health_map = self.load_all_domain_health().await?;
+        let slot_counts = self.load_proxy_slot_counts().await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.get("id");
+            out.push(ProxyView {
+                label: row.get("label"),
+                kind: ProxyKind::from_db(row.get::<String, _>("kind").as_str()),
+                protocol: ProxyProtocol::from_db(row.get::<String, _>("protocol").as_str()),
+                host: row.get("host"),
+                port: row.get::<i64, _>("port") as u16,
+                has_auth: row.get::<i64, _>("has_auth") != 0,
+                has_rotation_url: row.get::<i64, _>("has_rotation_url") != 0,
+                rotation_cooldown_sec: row.get("rotation_cooldown_sec"),
+                last_rotated_at: parse_opt_dt(row.get("last_rotated_at")),
+                max_slots: row.get("max_slots"),
+                active_slots_count: *slot_counts.get(&id).unwrap_or(&0),
+                expires_at: parse_opt_dt(row.get("expires_at")),
+                status: ProxyStatus::from_db(row.get::<String, _>("status").as_str()),
+                notes: row.get("notes"),
+                bytes_in: row.get("bytes_in"),
+                bytes_out: row.get("bytes_out"),
+                tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                intel: intel_map.get(&id).cloned(),
+                domain_health: health_map.get(&id).cloned().unwrap_or_default(),
+                created_at: parse_dt(row.get("created_at")),
+                updated_at: parse_dt(row.get("updated_at")),
+                id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_raw_proxy(&self, proxy_id: &str) -> Result<Option<RawProxyRecord>> {
+        let row = sqlx::query(
+            r#"SELECT id, label, kind, protocol, host, port, creds_enc, rotation_url_enc,
+                      rotation_cooldown_sec, last_rotated_at, max_slots, expires_at, status
+               FROM proxies WHERE id = ?"#,
+        )
+        .bind(proxy_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let creds_enc: Option<String> = row.get("creds_enc");
+        let credentials = match creds_enc {
+            Some(enc) => Some(serde_json::from_str::<ProxyCredentials>(&self.vault.decrypt(&enc)?)?),
+            None => None,
+        };
+        let rot_enc: Option<String> = row.get("rotation_url_enc");
+        let rotation_url = match rot_enc {
+            Some(enc) => Some(self.vault.decrypt(&enc)?),
+            None => None,
+        };
+        let tags: Vec<String> =
+            sqlx::query_scalar("SELECT tag FROM proxy_tags WHERE proxy_id = ? ORDER BY tag")
+                .bind(proxy_id)
+                .fetch_all(&self.pool)
+                .await?;
+
+        Ok(Some(RawProxyRecord {
+            id: row.get("id"),
+            label: row.get("label"),
+            kind: ProxyKind::from_db(row.get::<String, _>("kind").as_str()),
+            protocol: ProxyProtocol::from_db(row.get::<String, _>("protocol").as_str()),
+            host: row.get("host"),
+            port: row.get::<i64, _>("port") as u16,
+            credentials,
+            rotation_url,
+            rotation_cooldown_sec: row.get("rotation_cooldown_sec"),
+            last_rotated_at: parse_opt_dt(row.get("last_rotated_at")),
+            max_slots: row.get("max_slots"),
+            expires_at: parse_opt_dt(row.get("expires_at")),
+            status: ProxyStatus::from_db(row.get::<String, _>("status").as_str()),
+            tags,
+        }))
+    }
+
+    pub async fn list_all_raw_proxies(&self) -> Result<Vec<RawProxyRecord>> {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM proxies")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(raw) = self.get_raw_proxy(&id).await? {
+                out.push(raw);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn reveal_proxy_secret(&self, proxy_id: &str) -> Result<Option<RevealedProxySecret>> {
+        let Some(raw) = self.get_raw_proxy(proxy_id).await? else {
+            return Ok(None);
+        };
+        self.record_event(
+            "secret_revealed",
+            Some(proxy_id),
+            None,
+            None,
+            "Operator explicitly revealed proxy credentials in UI/API",
+        )
+        .await?;
+        let username = raw.credentials.as_ref().map(|c| c.username.clone());
+        let password = raw.credentials.as_ref().map(|c| c.password.clone());
+        let formatted_url = format_proxy_url(
+            raw.protocol,
+            &raw.host,
+            raw.port,
+            username.as_deref(),
+            password.as_deref(),
+        );
+        Ok(Some(RevealedProxySecret {
+            proxy_id: raw.id,
+            protocol: raw.protocol,
+            host: raw.host,
+            port: raw.port,
+            username,
+            password,
+            rotation_url: raw.rotation_url,
+            formatted_url,
+        }))
+    }
+
+    pub async fn patch_proxy(&self, proxy_id: &str, patch: ProxyPatch) -> Result<bool> {
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM proxies WHERE id = ?")
+            .bind(proxy_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let now = Utc::now().to_rfc3339();
+        if let Some(label) = patch.label {
+            sqlx::query("UPDATE proxies SET label = ?, updated_at = ? WHERE id = ?")
+                .bind(label)
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(kind) = patch.kind {
+            sqlx::query("UPDATE proxies SET kind = ?, updated_at = ? WHERE id = ?")
+                .bind(kind.as_str())
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(max_slots) = patch.max_slots {
+            sqlx::query("UPDATE proxies SET max_slots = ?, updated_at = ? WHERE id = ?")
+                .bind(max_slots.max(1))
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(expires_at) = patch.expires_at {
+            sqlx::query("UPDATE proxies SET expires_at = ?, updated_at = ? WHERE id = ?")
+                .bind(expires_at.map(|d| d.to_rfc3339()))
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(status) = patch.status {
+            sqlx::query("UPDATE proxies SET status = ?, updated_at = ? WHERE id = ?")
+                .bind(status.as_str())
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(notes) = patch.notes {
+            sqlx::query("UPDATE proxies SET notes = ?, updated_at = ? WHERE id = ?")
+                .bind(notes)
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(cooldown) = patch.rotation_cooldown_sec {
+            sqlx::query("UPDATE proxies SET rotation_cooldown_sec = ?, updated_at = ? WHERE id = ?")
+                .bind(cooldown.max(5))
+                .bind(&now)
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(rot_opt) = patch.rotation_url {
+            match rot_opt {
+                Some(url) if !url.trim().is_empty() => {
+                    let enc = self.vault.encrypt(url.trim())?;
+                    sqlx::query(
+                        "UPDATE proxies SET rotation_url_enc = ?, has_rotation_url = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(enc)
+                    .bind(&now)
+                    .bind(proxy_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
+                _ => {
+                    sqlx::query(
+                        "UPDATE proxies SET rotation_url_enc = NULL, has_rotation_url = 0, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(proxy_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
+        if let Some(tags) = patch.tags {
+            sqlx::query("DELETE FROM proxy_tags WHERE proxy_id = ?")
+                .bind(proxy_id)
+                .execute(&self.pool)
+                .await?;
+            for tag in tags {
+                let clean = tag.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    sqlx::query("INSERT OR IGNORE INTO proxy_tags (proxy_id, tag) VALUES (?, ?)")
+                        .bind(proxy_id)
+                        .bind(clean)
+                        .execute(&self.pool)
+                        .await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub async fn delete_proxy(&self, proxy_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM proxies WHERE id = ?")
+            .bind(proxy_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_proxy_status(&self, proxy_id: &str, status: ProxyStatus) -> Result<()> {
+        sqlx::query("UPDATE proxies SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(Utc::now().to_rfc3339())
+            .bind(proxy_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_proxy_rotated(&self, proxy_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE proxies SET last_rotated_at = ?, updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&now)
+            .bind(proxy_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_proxy_traffic(&self, proxy_id: &str, bytes_in: u64, bytes_out: u64) -> Result<()> {
+        sqlx::query("UPDATE proxies SET bytes_in = bytes_in + ?, bytes_out = bytes_out + ? WHERE id = ?")
+            .bind(bytes_in as i64)
+            .bind(bytes_out as i64)
+            .bind(proxy_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_proxy_intel(&self, proxy_id: &str, intel: &ProxyIntelView) -> Result<()> {
+        let hits_json = serde_json::to_string(&intel.blocklist_hits)?;
+        sqlx::query(
+            r#"INSERT INTO proxy_intel (
+                proxy_id, exit_ip, country_code, country_name, city, asn, asn_org,
+                ip_type, fraud_score, blocklist_hits_json, ping_ms, connect_ms,
+                dns_ok, last_error, checked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(proxy_id) DO UPDATE SET
+                exit_ip = COALESCE(excluded.exit_ip, proxy_intel.exit_ip),
+                country_code = COALESCE(excluded.country_code, proxy_intel.country_code),
+                country_name = COALESCE(excluded.country_name, proxy_intel.country_name),
+                city = COALESCE(excluded.city, proxy_intel.city),
+                asn = COALESCE(excluded.asn, proxy_intel.asn),
+                asn_org = COALESCE(excluded.asn_org, proxy_intel.asn_org),
+                ip_type = COALESCE(excluded.ip_type, proxy_intel.ip_type),
+                fraud_score = COALESCE(excluded.fraud_score, proxy_intel.fraud_score),
+                blocklist_hits_json = excluded.blocklist_hits_json,
+                ping_ms = COALESCE(excluded.ping_ms, proxy_intel.ping_ms),
+                connect_ms = COALESCE(excluded.connect_ms, proxy_intel.connect_ms),
+                dns_ok = excluded.dns_ok,
+                last_error = excluded.last_error,
+                checked_at = excluded.checked_at"#,
+        )
+        .bind(proxy_id)
+        .bind(&intel.exit_ip)
+        .bind(&intel.country_code)
+        .bind(&intel.country_name)
+        .bind(&intel.city)
+        .bind(intel.asn.map(i64::from))
+        .bind(&intel.asn_org)
+        .bind(&intel.ip_type)
+        .bind(intel.fraud_score.map(i64::from))
+        .bind(hits_json)
+        .bind(intel.ping_ms)
+        .bind(intel.connect_ms)
+        .bind(if intel.dns_ok { 1i64 } else { 0i64 })
+        .bind(&intel.last_error)
+        .bind(intel.checked_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_project(&self, input: CreateProjectInput) -> Result<ProjectView> {
+        let slug = input.slug.trim().to_ascii_lowercase();
+        if slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!("project slug must be non-empty alphanumeric with '-' or '_'");
+        }
+        let id = format!("prj_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
+        let now = Utc::now();
+        let declared: Vec<String> = input
+            .declared_domains
+            .iter()
+            .map(|d| normalize_domain_key(d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        let exclusive: Vec<String> = input
+            .exclusive_domains
+            .iter()
+            .map(|d| normalize_domain_key(d))
+            .filter(|d| !d.is_empty())
+            .collect();
+
+        sqlx::query(
+            r#"INSERT INTO projects (
+                id, slug, name, declared_domains_json, exclusive_domains_json,
+                default_max_accounts_per_proxy, allow_direct_credentials, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&id)
+        .bind(&slug)
+        .bind(input.name.trim())
+        .bind(serde_json::to_string(&declared)?)
+        .bind(serde_json::to_string(&exclusive)?)
+        .bind(input.default_max_accounts_per_proxy.max(1))
+        .bind(if input.allow_direct_credentials { 1i64 } else { 0i64 })
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(ProjectView {
+            id,
+            slug,
+            name: input.name.trim().to_string(),
+            declared_domains: declared,
+            exclusive_domains: exclusive,
+            default_max_accounts_per_proxy: input.default_max_accounts_per_proxy.max(1),
+            allow_direct_credentials: input.allow_direct_credentials,
+            active_slots_count: 0,
+            created_at: now,
+        })
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectView>> {
+        let rows = sqlx::query(
+            r#"SELECT p.id, p.slug, p.name, p.declared_domains_json, p.exclusive_domains_json,
+                      p.default_max_accounts_per_proxy, p.allow_direct_credentials, p.created_at,
+                      (SELECT COUNT(*) FROM slots s WHERE s.project_id = p.id) AS slot_cnt
+               FROM projects p ORDER BY p.created_at ASC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ProjectView {
+                id: row.get("id"),
+                slug: row.get("slug"),
+                name: row.get("name"),
+                declared_domains: parse_str_vec(row.get("declared_domains_json")),
+                exclusive_domains: parse_str_vec(row.get("exclusive_domains_json")),
+                default_max_accounts_per_proxy: row.get("default_max_accounts_per_proxy"),
+                allow_direct_credentials: row.get::<i64, _>("allow_direct_credentials") != 0,
+                active_slots_count: row.get("slot_cnt"),
+                created_at: parse_dt(row.get("created_at")),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_project_by_slug(&self, slug: &str) -> Result<Option<ProjectView>> {
+        let projects = self.list_projects().await?;
+        Ok(projects.into_iter().find(|p| p.slug == slug))
+    }
+
+    pub async fn list_slots(&self) -> Result<Vec<SlotView>> {
+        let rows = sqlx::query(
+            r#"SELECT s.id, s.project_id, p.slug AS project_slug, s.external_identity_id, s.label,
+                      s.required_tags_json, s.target_domains_json, s.isolation_mode, s.failover_mode,
+                      s.max_accounts_per_proxy_override, s.token_enc, s.primary_proxy_id, s.pinned,
+                      s.created_at, s.updated_at,
+                      pr.label AS proxy_label, pi.exit_ip AS exit_ip
+               FROM slots s
+               JOIN projects p ON p.id = s.project_id
+               LEFT JOIN proxies pr ON pr.id = s.primary_proxy_id
+               LEFT JOIN proxy_intel pi ON pi.proxy_id = s.primary_proxy_id
+               ORDER BY s.created_at DESC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let overrides = self.load_all_slot_overrides().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.get("id");
+            let token_enc: String = row.get("token_enc");
+            let token = self.vault.decrypt(&token_enc).unwrap_or_default();
+            let http_proxy_url = format!("http://{}:{}@{}", id, token, self.proxy_listen_display);
+            let socks5_proxy_url =
+                format!("socks5://{}:{}@{}", id, token, self.proxy_listen_display);
+
+            out.push(SlotView {
+                project_id: row.get("project_id"),
+                project_slug: row.get("project_slug"),
+                external_identity_id: row.get("external_identity_id"),
+                label: row.get("label"),
+                required_tags: parse_str_vec(row.get("required_tags_json")),
+                target_domains: parse_str_vec(row.get("target_domains_json")),
+                isolation_mode: IsolationMode::from_db(
+                    row.get::<String, _>("isolation_mode").as_str(),
+                ),
+                failover_mode: FailoverMode::from_db(row.get::<String, _>("failover_mode").as_str()),
+                max_accounts_per_proxy_override: row.get("max_accounts_per_proxy_override"),
+                primary_proxy_id: row.get("primary_proxy_id"),
+                primary_proxy_label: row.get("proxy_label"),
+                primary_exit_ip: row.get("exit_ip"),
+                pinned: row.get::<i64, _>("pinned") != 0,
+                domain_overrides: overrides.get(&id).cloned().unwrap_or_default(),
+                http_proxy_url,
+                socks5_proxy_url,
+                created_at: parse_dt(row.get("created_at")),
+                updated_at: parse_dt(row.get("updated_at")),
+                id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_slot(&self, slot_id: &str) -> Result<Option<SlotView>> {
+        let slots = self.list_slots().await?;
+        Ok(slots.into_iter().find(|s| s.id == slot_id))
+    }
+
+    pub async fn delete_slot(&self, slot_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM slots WHERE id = ?")
+            .bind(slot_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn insert_slot(
+        &self,
+        project_id: &str,
+        project_slug: &str,
+        external_identity_id: &str,
+        label: &str,
+        required_tags: &[String],
+        target_domains: &[String],
+        isolation_mode: IsolationMode,
+        failover_mode: FailoverMode,
+        max_accounts_override: Option<i64>,
+        primary_proxy_id: Option<&str>,
+        pinned: bool,
+    ) -> Result<String> {
+        let id = make_slot_id(project_slug);
+        let token = generate_slot_token();
+        let token_hash = hash_token_hex(&token);
+        let token_enc = self.vault.encrypt(&token)?;
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"INSERT INTO slots (
+                id, project_id, external_identity_id, label, required_tags_json, target_domains_json,
+                isolation_mode, failover_mode, max_accounts_per_proxy_override,
+                token_hash, token_enc, primary_proxy_id, pinned, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(external_identity_id)
+        .bind(label)
+        .bind(serde_json::to_string(required_tags)?)
+        .bind(serde_json::to_string(target_domains)?)
+        .bind(isolation_mode.as_str())
+        .bind(failover_mode.as_str())
+        .bind(max_accounts_override)
+        .bind(token_hash)
+        .bind(token_enc)
+        .bind(primary_proxy_id)
+        .bind(if pinned { 1i64 } else { 0i64 })
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(id)
+    }
+
+    pub async fn update_slot_primary_proxy(
+        &self,
+        slot_id: &str,
+        new_proxy_id: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE slots SET primary_proxy_id = ?, updated_at = ? WHERE id = ?")
+            .bind(new_proxy_id)
+            .bind(Utc::now().to_rfc3339())
+            .bind(slot_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_slot_domain_override(
+        &self,
+        slot_id: &str,
+        domain_key: &str,
+        proxy_id: &str,
+        reason: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        let domain = normalize_domain_key(domain_key);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO slot_domain_overrides (slot_id, domain_key, proxy_id, reason, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(slot_id, domain_key) DO UPDATE SET
+                 proxy_id = excluded.proxy_id,
+                 reason = excluded.reason,
+                 created_at = excluded.created_at,
+                 expires_at = excluded.expires_at"#,
+        )
+        .bind(slot_id)
+        .bind(domain)
+        .bind(proxy_id)
+        .bind(reason)
+        .bind(now)
+        .bind(expires_at.map(|d| d.to_rfc3339()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_slot_domain_override(&self, slot_id: &str, domain_key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM slot_domain_overrides WHERE slot_id = ? AND domain_key = ?")
+            .bind(slot_id)
+            .bind(normalize_domain_key(domain_key))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_domain_health(
+        &self,
+        proxy_id: &str,
+        domain_key: &str,
+        state: DomainHealthState,
+        banned_until: Option<DateTime<Utc>>,
+        fail_streak: i64,
+        ewma_latency_ms: Option<f64>,
+        delta_l4: i64,
+        delta_403: i64,
+        delta_429: i64,
+        delta_200: i64,
+        last_error_code: Option<&str>,
+    ) -> Result<()> {
+        let domain = normalize_domain_key(domain_key);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO proxy_domain_health (
+                proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
+                l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(proxy_id, domain_key) DO UPDATE SET
+                state = excluded.state,
+                banned_until = excluded.banned_until,
+                fail_streak = excluded.fail_streak,
+                ewma_latency_ms = COALESCE(excluded.ewma_latency_ms, proxy_domain_health.ewma_latency_ms),
+                l4_errors_1h = proxy_domain_health.l4_errors_1h + ?,
+                l7_403_1h = proxy_domain_health.l7_403_1h + ?,
+                l7_429_1h = proxy_domain_health.l7_429_1h + ?,
+                l7_200_1h = proxy_domain_health.l7_200_1h + ?,
+                last_error_code = COALESCE(excluded.last_error_code, proxy_domain_health.last_error_code),
+                updated_at = excluded.updated_at"#,
+        )
+        .bind(proxy_id)
+        .bind(&domain)
+        .bind(state.as_str())
+        .bind(banned_until.map(|d| d.to_rfc3339()))
+        .bind(fail_streak)
+        .bind(ewma_latency_ms)
+        .bind(delta_l4)
+        .bind(delta_403)
+        .bind(delta_429)
+        .bind(delta_200)
+        .bind(last_error_code)
+        .bind(&now)
+        .bind(delta_l4)
+        .bind(delta_403)
+        .bind(delta_429)
+        .bind(delta_200)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_domain_health(
+        &self,
+        proxy_id: &str,
+        domain_key: &str,
+    ) -> Result<Option<DomainHealthView>> {
+        let domain = normalize_domain_key(domain_key);
+        let row = sqlx::query(
+            r#"SELECT proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
+                      l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
+               FROM proxy_domain_health WHERE proxy_id = ? AND domain_key = ?"#,
+        )
+        .bind(proxy_id)
+        .bind(domain)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(row_to_domain_health))
+    }
+
+    pub async fn list_all_domain_health_flat(&self) -> Result<Vec<DomainHealthView>> {
+        let rows = sqlx::query(
+            r#"SELECT proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
+                      l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
+               FROM proxy_domain_health ORDER BY updated_at DESC"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_domain_health).collect())
+    }
+
+    pub async fn create_alert(
+        &self,
+        kind: &str,
+        severity: AlertSeverity,
+        proxy_id: Option<&str>,
+        slot_id: Option<&str>,
+        domain_key: Option<&str>,
+        message: &str,
+    ) -> Result<String> {
+        // Deduplicate identical unacknowledged alerts to avoid alert storms.
+        let existing: Option<(String,)> = sqlx::query_as(
+            r#"SELECT id FROM alerts
+               WHERE kind = ? AND acknowledged = 0
+                 AND COALESCE(proxy_id, '') = COALESCE(?, '')
+                 AND COALESCE(slot_id, '') = COALESCE(?, '')
+                 AND COALESCE(domain_key, '') = COALESCE(?, '')
+               LIMIT 1"#,
+        )
+        .bind(kind)
+        .bind(proxy_id)
+        .bind(slot_id)
+        .bind(domain_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((id,)) = existing {
+            return Ok(id);
+        }
+
+        let id = format!("alt_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
+        sqlx::query(
+            r#"INSERT INTO alerts (id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)"#,
+        )
+        .bind(&id)
+        .bind(kind)
+        .bind(severity.as_str())
+        .bind(proxy_id)
+        .bind(slot_id)
+        .bind(domain_key)
+        .bind(message)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn list_alerts(&self, only_unacked: bool) -> Result<Vec<AlertView>> {
+        let query = if only_unacked {
+            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 200"
+        } else {
+            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at FROM alerts ORDER BY acknowledged ASC, created_at DESC LIMIT 200"
+        };
+        let rows = sqlx::query(query).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AlertView {
+                id: r.get("id"),
+                kind: r.get("kind"),
+                severity: AlertSeverity::from_db(r.get::<String, _>("severity").as_str()),
+                proxy_id: r.get("proxy_id"),
+                slot_id: r.get("slot_id"),
+                domain_key: r.get("domain_key"),
+                message: r.get("message"),
+                acknowledged: r.get::<i64, _>("acknowledged") != 0,
+                created_at: parse_dt(r.get("created_at")),
+            })
+            .collect())
+    }
+
+    pub async fn acknowledge_alert(&self, alert_id: &str) -> Result<bool> {
+        let res = sqlx::query("UPDATE alerts SET acknowledged = 1 WHERE id = ?")
+            .bind(alert_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn record_event(
+        &self,
+        event_type: &str,
+        proxy_id: Option<&str>,
+        slot_id: Option<&str>,
+        domain_key: Option<&str>,
+        detail: &str,
+    ) -> Result<()> {
+        let id = format!("evt_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
+        sqlx::query(
+            "INSERT INTO events (id, event_type, proxy_id, slot_id, domain_key, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(event_type)
+        .bind(proxy_id)
+        .bind(slot_id)
+        .bind(domain_key)
+        .bind(detail)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        // Keep event log bounded to latest 2000 rows so SQLite stays tiny.
+        sqlx::query(
+            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY created_at DESC LIMIT 2000)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_events(&self, limit: i64) -> Result<Vec<EventLogEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, event_type, proxy_id, slot_id, domain_key, detail, created_at FROM events ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| EventLogEntry {
+                id: r.get("id"),
+                event_type: r.get("event_type"),
+                proxy_id: r.get("proxy_id"),
+                slot_id: r.get("slot_id"),
+                domain_key: r.get("domain_key"),
+                detail: r.get("detail"),
+                created_at: parse_dt(r.get("created_at")),
+            })
+            .collect())
+    }
+
+    async fn load_all_tags(&self) -> Result<HashMap<String, Vec<String>>> {
+        let rows = sqlx::query("SELECT proxy_id, tag FROM proxy_tags ORDER BY tag")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for r in rows {
+            map.entry(r.get("proxy_id")).or_default().push(r.get("tag"));
+        }
+        Ok(map)
+    }
+
+    async fn load_all_intel(&self) -> Result<HashMap<String, ProxyIntelView>> {
+        let rows = sqlx::query(
+            r#"SELECT proxy_id, exit_ip, country_code, country_name, city, asn, asn_org,
+                      ip_type, fraud_score, blocklist_hits_json, ping_ms, connect_ms,
+                      dns_ok, last_error, checked_at
+               FROM proxy_intel"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let pid: String = r.get("proxy_id");
+            map.insert(
+                pid,
+                ProxyIntelView {
+                    exit_ip: r.get("exit_ip"),
+                    country_code: r.get("country_code"),
+                    country_name: r.get("country_name"),
+                    city: r.get("city"),
+                    asn: r.get::<Option<i64>, _>("asn").map(|v| v as u32),
+                    asn_org: r.get("asn_org"),
+                    ip_type: r.get("ip_type"),
+                    fraud_score: r.get::<Option<i64>, _>("fraud_score").map(|v| v as u8),
+                    blocklist_hits: parse_str_vec(r.get("blocklist_hits_json")),
+                    ping_ms: r.get("ping_ms"),
+                    connect_ms: r.get("connect_ms"),
+                    dns_ok: r.get::<i64, _>("dns_ok") != 0,
+                    last_error: r.get("last_error"),
+                    checked_at: parse_dt(r.get("checked_at")),
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    async fn load_all_domain_health(&self) -> Result<HashMap<String, Vec<DomainHealthView>>> {
+        let all = self.list_all_domain_health_flat().await?;
+        let mut map: HashMap<String, Vec<DomainHealthView>> = HashMap::new();
+        for item in all {
+            map.entry(item.proxy_id.clone()).or_default().push(item);
+        }
+        Ok(map)
+    }
+
+    async fn load_proxy_slot_counts(&self) -> Result<HashMap<String, i64>> {
+        let rows = sqlx::query(
+            r#"SELECT proxy_id, COUNT(DISTINCT slot_id) AS cnt FROM (
+                SELECT primary_proxy_id AS proxy_id, id AS slot_id FROM slots WHERE primary_proxy_id IS NOT NULL
+                UNION
+                SELECT proxy_id, slot_id FROM slot_domain_overrides
+            ) GROUP BY proxy_id"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            map.insert(r.get("proxy_id"), r.get("cnt"));
+        }
+        Ok(map)
+    }
+
+    async fn load_all_slot_overrides(&self) -> Result<HashMap<String, Vec<SlotDomainOverrideView>>> {
+        let rows = sqlx::query(
+            "SELECT slot_id, domain_key, proxy_id, reason, created_at, expires_at FROM slot_domain_overrides",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map: HashMap<String, Vec<SlotDomainOverrideView>> = HashMap::new();
+        for r in rows {
+            map.entry(r.get("slot_id"))
+                .or_default()
+                .push(SlotDomainOverrideView {
+                    domain_key: r.get("domain_key"),
+                    proxy_id: r.get("proxy_id"),
+                    reason: r.get("reason"),
+                    created_at: parse_dt(r.get("created_at")),
+                    expires_at: parse_opt_dt(r.get("expires_at")),
+                });
+        }
+        Ok(map)
+    }
+
+    pub async fn load_slot_token_hashes(&self) -> Result<HashMap<String, String>> {
+        let rows = sqlx::query("SELECT id, token_hash FROM slots")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            map.insert(r.get("id"), r.get("token_hash"));
+        }
+        Ok(map)
+    }
+
+    pub async fn list_all_tags_distinct(&self) -> Result<Vec<String>> {
+        let tags: Vec<String> = sqlx::query_scalar("SELECT DISTINCT tag FROM proxy_tags ORDER BY tag")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(tags)
+    }
+
+    pub async fn get_subnet_and_asn_for_proxies(&self) -> Result<HashMap<String, (Option<String>, Option<u32>)>> {
+        let intel = self.load_all_intel().await?;
+        let mut out = HashMap::new();
+        for (pid, info) in intel {
+            let subnet = info.exit_ip.as_deref().and_then(ipv4_slash24);
+            out.insert(pid, (subnet, info.asn));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_project_domain_sets(
+        &self,
+    ) -> Result<HashMap<String, (HashSet<String>, HashSet<String>, i64)>> {
+        let projects = self.list_projects().await?;
+        let mut out = HashMap::new();
+        for p in projects {
+            out.insert(
+                p.id,
+                (
+                    p.declared_domains.into_iter().collect(),
+                    p.exclusive_domains.into_iter().collect(),
+                    p.default_max_accounts_per_proxy,
+                ),
+            );
+        }
+        Ok(out)
+    }
+}
+
+fn ipv4_slash24(ip: &str) -> Option<String> {
+    let parsed: std::net::Ipv4Addr = ip.parse().ok()?;
+    let o = parsed.octets();
+    Some(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+}
+
+fn row_to_domain_health(r: sqlx::sqlite::SqliteRow) -> DomainHealthView {
+    DomainHealthView {
+        proxy_id: r.get("proxy_id"),
+        domain_key: r.get("domain_key"),
+        state: DomainHealthState::from_db(r.get::<String, _>("state").as_str()),
+        banned_until: parse_opt_dt(r.get("banned_until")),
+        fail_streak: r.get("fail_streak"),
+        ewma_latency_ms: r.get("ewma_latency_ms"),
+        l4_errors_1h: r.get("l4_errors_1h"),
+        l7_403_1h: r.get("l7_403_1h"),
+        l7_429_1h: r.get("l7_429_1h"),
+        l7_200_1h: r.get("l7_200_1h"),
+        last_error_code: r.get("last_error_code"),
+        updated_at: parse_dt(r.get("updated_at")),
+    }
+}
+
+fn parse_str_vec(raw: String) -> Vec<String> {
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn parse_dt(raw: String) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn parse_opt_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}

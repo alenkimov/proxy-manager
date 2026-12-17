@@ -1,0 +1,607 @@
+use crate::state::{AppState, SseMessage};
+use crate::ui_embed::serve_ui;
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{delete, get, patch, post},
+};
+use chrono::{DateTime, Utc};
+use pm_checker::CheckTier;
+use pm_checker::rotator::rotate_mobile_ip;
+use pm_core::allocator::EnsureSlotRequest;
+use pm_core::db::{CreateProjectInput, ProxyPatch};
+use pm_core::models::{
+    ProxyKind, ProxyProtocol, TelemetryEventInput, normalize_domain_key,
+};
+use pm_core::parser::parse_bulk_proxies;
+use serde::Deserialize;
+use std::convert::Infallible;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::cors::CorsLayer;
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(serde_json::json!({ "error": self.1 })),
+        )
+            .into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        ApiError(StatusCode::BAD_REQUEST, err.to_string())
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/summary", get(get_summary))
+        .route("/events", get(sse_events))
+        .route("/activity", get(get_activity))
+        .route("/tags", get(get_tags))
+        .route("/proxies", get(list_proxies))
+        .route("/proxies/import", post(import_proxies))
+        .route("/proxies/check", post(check_proxies))
+        .route("/proxies/{id}", patch(patch_proxy).delete(delete_proxy))
+        .route("/proxies/{id}/reveal", post(reveal_proxy))
+        .route("/proxies/{id}/rotate", post(rotate_proxy))
+        .route("/proxies/{id}/swap-all", post(swap_all_on_proxy))
+        .route("/proxies/{id}/domains/{domain}/ban", post(ban_proxy_domain))
+        .route("/proxies/{id}/domains/{domain}/unban", post(unban_proxy_domain))
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/slots", get(list_slots))
+        .route("/slots/ensure", post(ensure_slot))
+        .route("/slots/{id}", delete(delete_slot))
+        .route("/slots/{id}/swap", post(swap_slot))
+        .route("/slots/{id}/lease", post(lease_slot_direct))
+        .route("/telemetry/events", post(ingest_telemetry))
+        .route("/alerts", get(list_alerts))
+        .route("/alerts/{id}/ack", post(ack_alert))
+        .route("/feeds/status", get(get_feeds_status))
+        .route("/feeds/refresh", post(refresh_feeds));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .nest("/api/v1", api)
+        .fallback(serve_ui)
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "proxy_bind": state.proxy_bind_display,
+        "snapshot_version": state.snapshot.load().version,
+        "active_tunnels": state.registry.active_count(),
+    }))
+}
+
+async fn get_summary(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let summary = state.compute_summary().await?;
+    let feeds = state.checker.intel.status();
+    Ok(Json(serde_json::json!({
+        "summary": summary,
+        "feeds": feeds,
+        "proxy_bind": state.proxy_bind_display,
+        "ui_url": state.ui_url,
+    })))
+}
+
+async fn sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.sse_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(payload) => serde_json::to_string(&payload)
+            .ok()
+            .map(|json| Ok(Event::default().data(json))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    #[serde(default = "default_activity_limit")]
+    limit: i64,
+}
+fn default_activity_limit() -> i64 {
+    100
+}
+
+async fn get_activity(
+    State(state): State<AppState>,
+    Query(q): Query<ActivityQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let events = state.store.list_events(q.limit).await?;
+    Ok(Json(serde_json::json!({ "events": events })))
+}
+
+async fn get_tags(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let tags = state.store.list_all_tags_distinct().await?;
+    Ok(Json(serde_json::json!({ "tags": tags })))
+}
+
+async fn list_proxies(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let proxies = state.store.list_proxies().await?;
+    Ok(Json(serde_json::json!({ "proxies": proxies })))
+}
+
+#[derive(Deserialize)]
+struct ImportRequest {
+    raw: String,
+    #[serde(default = "default_http")]
+    default_protocol: ProxyProtocol,
+    #[serde(default = "default_dc")]
+    default_kind: ProxyKind,
+    #[serde(default)]
+    default_tags: Vec<String>,
+    #[serde(default = "default_max_slots")]
+    max_slots: i64,
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    auto_check: bool,
+}
+fn default_http() -> ProxyProtocol {
+    ProxyProtocol::Http
+}
+fn default_dc() -> ProxyKind {
+    ProxyKind::StaticDc
+}
+fn default_max_slots() -> i64 {
+    4
+}
+
+async fn import_proxies(
+    State(state): State<AppState>,
+    Json(req): Json<ImportRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let parsed = parse_bulk_proxies(
+        &req.raw,
+        req.default_protocol,
+        req.default_kind,
+        &req.default_tags,
+    );
+
+    if req.dry_run {
+        // Redact passwords in preview response (never echo secrets unnecessarily).
+        let preview: Vec<serde_json::Value> = parsed
+            .parsed
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "line_number": p.line_number,
+                    "protocol": p.protocol,
+                    "kind": p.kind,
+                    "host": p.host,
+                    "port": p.port,
+                    "has_auth": p.username.is_some(),
+                    "has_rotation_url": p.rotation_url.is_some(),
+                    "label": p.label,
+                    "tags": p.tags,
+                })
+            })
+            .collect();
+        return Ok(Json(serde_json::json!({
+            "dry_run": true,
+            "preview": preview,
+            "errors": parsed.errors,
+            "duplicates_in_batch": parsed.duplicates_in_batch,
+        })));
+    }
+
+    let report = state
+        .store
+        .import_proxies(&parsed.parsed, req.max_slots, req.expires_at)
+        .await?;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+
+    if req.auto_check && !report.proxy_ids.is_empty() {
+        let ids = report.proxy_ids.clone();
+        let st = state.clone();
+        tokio::spawn(async move {
+            let sse = st.sse_tx.clone();
+            st.checker
+                .check_bulk(ids, CheckTier::Tier1Intel, vec![], move |prog| {
+                    let _ = sse.send(SseMessage::CheckProgress(prog));
+                })
+                .await;
+            let _ = st.reload_snapshot().await;
+            st.notify_change("proxies");
+        });
+    }
+
+    Ok(Json(serde_json::json!({
+        "dry_run": false,
+        "report": report,
+        "errors": parsed.errors,
+        "duplicates_in_batch": parsed.duplicates_in_batch,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CheckRequest {
+    #[serde(default)]
+    proxy_ids: Vec<String>,
+    #[serde(default)]
+    tier: CheckTier,
+    #[serde(default)]
+    domains: Vec<String>,
+}
+
+async fn check_proxies(
+    State(state): State<AppState>,
+    Json(req): Json<CheckRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ids = if req.proxy_ids.is_empty() {
+        state
+            .store
+            .list_proxies()
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect()
+    } else {
+        req.proxy_ids
+    };
+    let count = ids.len();
+    let st = state.clone();
+    tokio::spawn(async move {
+        let sse = st.sse_tx.clone();
+        st.checker
+            .check_bulk(ids, req.tier, req.domains, move |prog| {
+                let _ = sse.send(SseMessage::CheckProgress(prog));
+            })
+            .await;
+        let _ = st.reload_snapshot().await;
+        st.notify_change("proxies");
+    });
+
+    Ok(Json(serde_json::json!({
+        "started": true,
+        "total": count,
+        "tier": req.tier,
+    })))
+}
+
+async fn patch_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<ProxyPatch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let found = state.store.patch_proxy(&id, patch).await?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    }
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn delete_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cancelled = state.registry.cancel_for_proxy(&id);
+    let found = state.store.delete_proxy(&id).await?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    }
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "ok": true, "cancelled_tunnels": cancelled })))
+}
+
+async fn reveal_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(secret) = state.store.reveal_proxy_secret(&id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    };
+    Ok(Json(serde_json::to_value(secret).unwrap()))
+}
+
+async fn rotate_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(raw) = state.store.get_raw_proxy(&id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    };
+    let proxies = state.store.list_proxies().await?;
+    let before_ip = proxies
+        .into_iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.intel)
+        .and_then(|i| i.exit_ip);
+
+    let report = rotate_mobile_ip(
+        &raw,
+        before_ip,
+        &state.checker.intel,
+        state.allow_private_rotation,
+    )
+    .await?;
+
+    state.store.mark_proxy_rotated(&id).await?;
+    let _ = state
+        .store
+        .record_event(
+            "proxy_rotated",
+            Some(&id),
+            None,
+            None,
+            &format!(
+                "Mobile IP rotated: {:?} -> {:?} (changed={}, polls={})",
+                report.before_ip, report.after_ip, report.ip_changed, report.poll_attempts
+            ),
+        )
+        .await;
+    // Refresh intel immediately if IP changed.
+    let _ = state
+        .checker
+        .check_single(&id, CheckTier::Tier1Intel, &[])
+        .await;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+    Ok(Json(serde_json::to_value(report).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct SwapAllReq {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn swap_all_on_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SwapAllReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let plan = state
+        .store
+        .swap_all_slots_on_proxy(&id, req.dry_run)
+        .await?;
+    let mut cancelled = 0usize;
+    if !req.dry_run {
+        let _ = state.reload_snapshot().await;
+        cancelled = state.registry.cancel_for_proxy(&id);
+        state.notify_change("slots");
+        state.notify_change("proxies");
+    }
+    Ok(Json(serde_json::json!({
+        "dry_run": req.dry_run,
+        "plan": plan,
+        "cancelled_tunnels": cancelled,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BanDomainReq {
+    ttl_minutes: Option<i64>,
+    #[serde(default = "default_manual_ban")]
+    reason: String,
+}
+fn default_manual_ban() -> String {
+    "manual_ban".to_string()
+}
+
+async fn ban_proxy_domain(
+    State(state): State<AppState>,
+    Path((id, domain)): Path<(String, String)>,
+    Json(req): Json<BanDomainReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let domain_key = normalize_domain_key(&domain);
+    state
+        .store
+        .set_domain_ban(&id, &domain_key, true, req.ttl_minutes, &req.reason)
+        .await?;
+    let _ = state.reload_snapshot().await;
+    // Cancel ONLY tunnels on `(proxy, domain)` — keep all other domains alive!
+    let cancelled = state.registry.cancel_for_proxy_domain(&id, &domain_key);
+    state.notify_change("proxies");
+    state.notify_change("slots");
+    Ok(Json(serde_json::json!({ "ok": true, "cancelled_tunnels": cancelled })))
+}
+
+async fn unban_proxy_domain(
+    State(state): State<AppState>,
+    Path((id, domain)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let domain_key = normalize_domain_key(&domain);
+    state
+        .store
+        .set_domain_ban(&id, &domain_key, false, None, "manual_unban")
+        .await?;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_projects(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let projects = state.store.list_projects().await?;
+    Ok(Json(serde_json::json!({ "projects": projects })))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Json(input): Json<CreateProjectInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = state.store.create_project(input).await?;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("projects");
+    Ok(Json(serde_json::json!({ "project": project })))
+}
+
+async fn list_slots(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let slots = state.store.list_slots().await?;
+    Ok(Json(serde_json::json!({ "slots": slots })))
+}
+
+async fn ensure_slot(
+    State(state): State<AppState>,
+    Json(req): Json<EnsureSlotRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let slot = state.store.ensure_slot(req).await?;
+    let _ = state.reload_snapshot().await;
+    state.notify_change("slots");
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "slot": slot })))
+}
+
+async fn delete_slot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cancelled = state.registry.cancel_for_slot(&id, None);
+    let found = state.store.delete_slot(&id).await?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "slot not found".into()));
+    }
+    let _ = state.reload_snapshot().await;
+    state.notify_change("slots");
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({ "ok": true, "cancelled_tunnels": cancelled })))
+}
+
+#[derive(Deserialize)]
+struct SwapSlotReq {
+    target_proxy_id: Option<String>,
+    #[serde(default = "default_manual_swap")]
+    reason: String,
+    #[serde(default = "default_true")]
+    cancel_active_tunnels: bool,
+}
+fn default_manual_swap() -> String {
+    "manual_hot_swap".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+async fn swap_slot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SwapSlotReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (slot, old_proxy_id) = state
+        .store
+        .swap_slot(&id, req.target_proxy_id.as_deref(), &req.reason)
+        .await?;
+    let _ = state.reload_snapshot().await;
+    let cancelled = if req.cancel_active_tunnels {
+        state
+            .registry
+            .cancel_for_slot(&id, old_proxy_id.as_deref())
+    } else {
+        0
+    };
+    state.notify_change("slots");
+    state.notify_change("proxies");
+    Ok(Json(serde_json::json!({
+        "slot": slot,
+        "old_proxy_id": old_proxy_id,
+        "cancelled_tunnels": cancelled,
+    })))
+}
+
+/// Optional Direct Lease escape hatch — strictly blocked unless `project.allow_direct_credentials == true`.
+async fn lease_slot_direct(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(slot) = state.store.get_slot(&id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "slot not found".into()));
+    };
+    let projects = state.store.list_projects().await?;
+    let allowed = projects
+        .into_iter()
+        .find(|p| p.id == slot.project_id)
+        .map(|p| p.allow_direct_credentials)
+        .unwrap_or(false);
+    if !allowed {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "direct credential lease is disabled for this project (Vault boundary enforced)".into(),
+        ));
+    }
+    let Some(ref proxy_id) = slot.primary_proxy_id else {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "slot has no assigned proxy".into(),
+        ));
+    };
+    let Some(secret) = state.store.reveal_proxy_secret(proxy_id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+    };
+    Ok(Json(serde_json::json!({
+        "slot_id": id,
+        "lease_ttl_sec": 300,
+        "upstream": secret,
+    })))
+}
+
+#[derive(Deserialize)]
+struct TelemetryBatchReq {
+    events: Vec<TelemetryEventInput>,
+}
+
+async fn ingest_telemetry(
+    State(state): State<AppState>,
+    Json(req): Json<TelemetryBatchReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let processed = state.store.ingest_telemetry_batch(&req.events).await?;
+    let _ = state.reload_snapshot().await;
+    if processed > 0 {
+        state.notify_change("proxies");
+    }
+    Ok(Json(serde_json::json!({ "processed": processed })))
+}
+
+#[derive(Deserialize)]
+struct AlertQuery {
+    #[serde(default)]
+    only_unacked: bool,
+}
+
+async fn list_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<AlertQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let alerts = state.store.list_alerts(q.only_unacked).await?;
+    Ok(Json(serde_json::json!({ "alerts": alerts })))
+}
+
+async fn ack_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ok = state.store.acknowledge_alert(&id).await?;
+    state.notify_change("alerts");
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn get_feeds_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::to_value(state.checker.intel.status()).unwrap())
+}
+
+async fn refresh_feeds(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let status = state.checker.intel.refresh_offline_feeds().await?;
+    state.notify_change("feeds");
+    Ok(Json(serde_json::to_value(status).unwrap()))
+}

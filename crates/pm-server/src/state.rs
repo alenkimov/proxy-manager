@@ -1,0 +1,218 @@
+use arc_swap::ArcSwap;
+use chrono::{Duration, Utc};
+use pm_checker::{CheckerService, ProxyCheckProgress};
+use pm_core::db::Store;
+use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus};
+use pm_core::snapshot::RoutingSnapshot;
+use pm_dataplane::{ActiveTunnelRegistry, DataPlaneEvent, DataPlaneMetrics};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SseMessage {
+    CheckProgress(ProxyCheckProgress),
+    SnapshotUpdated { version: u64 },
+    AlertCreated { kind: String, message: String },
+    DataChanged { resource: String },
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Store,
+    pub snapshot: Arc<ArcSwap<RoutingSnapshot>>,
+    pub snapshot_ver: Arc<AtomicU64>,
+    pub metrics: Arc<DataPlaneMetrics>,
+    pub registry: Arc<ActiveTunnelRegistry>,
+    pub checker: CheckerService,
+    pub sse_tx: broadcast::Sender<SseMessage>,
+    pub allow_private_rotation: bool,
+    pub ui_url: String,
+    pub proxy_bind_display: String,
+    pub shutdown: CancellationToken,
+}
+
+impl AppState {
+    pub async fn reload_snapshot(&self) -> anyhow::Result<u64> {
+        let ver = self.snapshot_ver.fetch_add(1, Ordering::SeqCst) + 1;
+        let compiled = self.store.compile_routing_snapshot(ver).await?;
+        self.snapshot.store(Arc::new(compiled));
+        let _ = self.sse_tx.send(SseMessage::SnapshotUpdated { version: ver });
+        Ok(ver)
+    }
+
+    pub fn notify_change(&self, resource: &str) {
+        let _ = self.sse_tx.send(SseMessage::DataChanged {
+            resource: resource.to_string(),
+        });
+    }
+
+    pub async fn compute_summary(&self) -> anyhow::Result<DashboardSummary> {
+        let proxies = self.store.list_proxies().await?;
+        let slots = self.store.list_slots().await?;
+        let projects = self.store.list_projects().await?;
+        let alerts = self.store.list_alerts(true).await?;
+        let now = Utc::now();
+
+        let mut active = 0i64;
+        let mut degraded = 0i64;
+        let mut dead_or_pay = 0i64;
+        let mut expiring_72h = 0i64;
+        let mut per_tag_active: HashMap<String, i64> = HashMap::new();
+
+        for p in &proxies {
+            match p.status {
+                ProxyStatus::Active => {
+                    active += 1;
+                    for t in &p.tags {
+                        *per_tag_active.entry(t.clone()).or_default() += 1;
+                    }
+                }
+                ProxyStatus::Degraded => degraded += 1,
+                ProxyStatus::PaymentRequired | ProxyStatus::Expired => dead_or_pay += 1,
+                _ => {}
+            }
+            if let Some(exp) = p.expires_at {
+                if exp > now && (exp - now) <= Duration::hours(72) {
+                    expiring_72h += 1;
+                }
+            }
+        }
+
+        Ok(DashboardSummary {
+            total_proxies: proxies.len() as i64,
+            active_proxies: active,
+            degraded_proxies: degraded,
+            dead_or_payment_proxies: dead_or_pay,
+            expiring_72h_proxies: expiring_72h,
+            total_slots: slots.len() as i64,
+            total_projects: projects.len() as i64,
+            unacknowledged_alerts: alerts.len() as i64,
+            active_tunnels: self.registry.active_count(),
+            bytes_in_total: self.metrics.bytes_in_total.load(Ordering::Relaxed),
+            bytes_out_total: self.metrics.bytes_out_total.load(Ordering::Relaxed),
+            tunnels_total: self.metrics.tunnels_total.load(Ordering::Relaxed),
+            preflight_failovers_total: self
+                .metrics
+                .preflight_failovers_total
+                .load(Ordering::Relaxed),
+            per_tag_active,
+        })
+    }
+
+    pub fn spawn_background_tasks(&self, mut dp_rx: mpsc::Receiver<DataPlaneEvent>) {
+        // 1. Data Plane async event consumer (runs strictly off the Data Plane hot path).
+        let state_ev = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = dp_rx.recv().await {
+                match ev {
+                    DataPlaneEvent::UpstreamFailure {
+                        proxy_id,
+                        domain_key,
+                        error_code,
+                        is_payment_required,
+                    } => {
+                        if let Err(e) = state_ev
+                            .store
+                            .record_l4_failure(&proxy_id, &domain_key, &error_code, is_payment_required)
+                            .await
+                        {
+                            warn!(error = %e, "failed to persist L4 failure");
+                        } else {
+                            let _ = state_ev.reload_snapshot().await;
+                            state_ev.notify_change("proxies");
+                        }
+                    }
+                    DataPlaneEvent::PreflightFailover {
+                        slot_id,
+                        domain_key,
+                        selected_proxy_id,
+                        attempt_index,
+                    } => {
+                        info!(
+                            slot_id = ?slot_id,
+                            domain = %domain_key,
+                            proxy_id = %selected_proxy_id,
+                            attempt = attempt_index,
+                            "Data Plane executed transparent pre-flight failover"
+                        );
+                        if let Some(ref sid) = slot_id {
+                            let _ = state_ev
+                                .store
+                                .upsert_slot_domain_override(
+                                    sid,
+                                    &domain_key,
+                                    &selected_proxy_id,
+                                    "preflight_failover",
+                                    None,
+                                )
+                                .await;
+                            let _ = state_ev.reload_snapshot().await;
+                        }
+                    }
+                    DataPlaneEvent::DomainCollision {
+                        slot_id,
+                        proxy_id,
+                        domain_key,
+                    } => {
+                        let msg = format!(
+                            "Runtime domain collision detected: slot {:?} accessed exclusive domain '{}' on shared proxy {}",
+                            slot_id, domain_key, proxy_id
+                        );
+                        let _ = state_ev
+                            .store
+                            .create_alert(
+                                "domain_collision",
+                                AlertSeverity::Warning,
+                                Some(&proxy_id),
+                                slot_id.as_deref(),
+                                Some(&domain_key),
+                                &msg,
+                            )
+                            .await;
+                        let _ = state_ev.sse_tx.send(SseMessage::AlertCreated {
+                            kind: "domain_collision".to_string(),
+                            message: msg,
+                        });
+                    }
+                    DataPlaneEvent::TrafficClosed {
+                        proxy_id,
+                        bytes_in,
+                        bytes_out,
+                    } => {
+                        let _ = state_ev
+                            .store
+                            .add_proxy_traffic(&proxy_id, bytes_in, bytes_out)
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // 2. Periodic housekeeping (60s): expire proxies, transition expired domain bans to half_open, raise expiry alerts.
+        let state_hk = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = state_hk.shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        match state_hk.store.run_housekeeping().await {
+                            Ok(true) => {
+                                let _ = state_hk.reload_snapshot().await;
+                                state_hk.notify_change("proxies");
+                            }
+                            Ok(false) => {}
+                            Err(e) => warn!(error = %e, "housekeeping error"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

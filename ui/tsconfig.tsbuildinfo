@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/healthalertsview.tsx","./src/components/modaldialog.tsx","./src/components/prismlogo.tsx","./src/components/proxiesview.tsx","./src/components/settingsview.tsx","./src/components/slotsview.tsx"],"version":"5.9.3"}

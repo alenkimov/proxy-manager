@@ -1,0 +1,26 @@
+services:
+  proxy-manager:
+    build: .
+    container_name: proxy-manager
+    restart: unless-stopped
+    # Option A (default, works with Docker bridge networks):
+    # Bots in the same Docker network connect to `proxy-manager:1080`
+    # Host processes connect to `127.0.0.1:1080` (proxy) and `127.0.0.1:8090` (Web UI)
+    ports:
+      - "127.0.0.1:1080:1080"
+      - "127.0.0.1:8090:8090"
+    # Option B (lowest Linux loopback latency for snipers running with network_mode: host):
+    # Comment out `ports:` above and uncomment `network_mode: host` below:
+    # network_mode: host
+    environment:
+      PM_BIND_PROXY: "0.0.0.0:1080"
+      PM_BIND_UI: "0.0.0.0:8090"
+      PM_DATA_DIR: "/data"
+      PM_HEADLESS: "true"
+      # Optional: set a fixed 64-hex-char AES-256 master key (otherwise auto-generated in /data/master.key)
+      # PM_MASTER_KEY: ""
+    volumes:
+      - proxy_manager_data:/data
+
+volumes:
+  proxy_manager_data:

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#121216" stroke="rgba(255,255,255,0.12)" stroke-width="2"/>
+  <!-- Incoming single beam -->
+  <path d="M9 36 L25.5 31" stroke="#F4F4F5" stroke-width="3.2" stroke-linecap="round"/>
+  <!-- Internal refraction -->
+  <path d="M25.5 31 L39.5 27.5" stroke="#60A5FA" stroke-width="2.2" stroke-linecap="round" opacity="0.75"/>
+  <path d="M25.5 31 L42 35" stroke="#34D399" stroke-width="2.2" stroke-linecap="round" opacity="0.75"/>
+  <!-- Outgoing split beams -->
+  <path d="M39.5 27.5 L55 21" stroke="#60A5FA" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M42 35 L55 41" stroke="#34D399" stroke-width="3.4" stroke-linecap="round"/>
+  <!-- Minimalist geometric prism triangle -->
+  <path d="M32 14 L49 46 H15 Z" fill="rgba(255,255,255,0.04)" stroke="#F4F4F5" stroke-width="3" stroke-linejoin="round"/>
+</svg>
