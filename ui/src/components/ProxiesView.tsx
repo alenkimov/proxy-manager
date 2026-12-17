@@ -6,7 +6,6 @@ import {
   Ban,
   ChevronDown,
   ChevronRight,
-  Cloud,
   Columns3,
   Copy,
   Download,
@@ -37,6 +36,7 @@ import { parseBulkLinesLive } from '../utils/proxyParser';
 import { CountryFlag } from './CountryFlag';
 import { ModalDialog } from './ModalDialog';
 import { ProxyBulkEditor } from './ProxyBulkEditor';
+import { ShardXIcon } from './ShardXIcon';
 
 interface Props {
   proxies: ProxyView[];
@@ -1034,6 +1034,19 @@ export function ProxiesView({
                                         <span className="pill" style={{ fontSize: 10 }}>
                                           {p.protocol}
                                         </span>
+                                        {p.provider_meta?.provider_kind === 'shardx' && (
+                                          <span
+                                            className="muted"
+                                            style={{ display: 'inline-flex', alignItems: 'center' }}
+                                            title={`ShardX${
+                                              p.provider_meta.order_id
+                                                ? ` #${p.provider_meta.order_id}`
+                                                : ''
+                                            }`}
+                                          >
+                                            <ShardXIcon size={11} />
+                                          </span>
+                                        )}
                                         {p.has_rotation_url && (
                                           <span className="pill pill-blue" style={{ fontSize: 10 }}>
                                             mob
@@ -2103,8 +2116,8 @@ function ProxyInspectorDrawer({
         {proxy.provider_meta?.provider_kind === 'shardx' && proxy.provider_meta.order_id != null && (
           <div className="insp-section">
             <div className="insp-title">
-              <span className="row-flex" style={{ gap: 5 }}>
-                <Cloud size={12} /> ShardX Cloud
+              <span className="row-flex" style={{ gap: 6 }}>
+                <ShardXIcon size={13} /> ShardX Cloud
               </span>
               <span className="mono muted">#{proxy.provider_meta.order_id}</span>
             </div>

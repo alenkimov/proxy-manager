@@ -276,6 +276,7 @@ body,
 .main-area {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -424,16 +425,23 @@ body,
 
 .scroll-pane {
   flex: 1;
-  overflow: auto;
-  padding: 18px;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 18px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
+.scroll-pane > * {
+  flex-shrink: 0;
+}
+
 /* High-density Octo/ShardBrowser Data Table */
 .grid-scroll {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   container-type: inline-size;
 }
@@ -821,6 +829,7 @@ table.data-grid tbody tr:focus-within .row-actions {
 
 /* Card surface for secondary tabs */
 .surface-card {
+  flex-shrink: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 10px;

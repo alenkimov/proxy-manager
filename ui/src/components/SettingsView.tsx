@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Cloud, Download, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { ProviderView, ProxyProtocol, SummaryResponse } from '../types';
+import { ShardXIcon } from './ShardXIcon';
 
 interface Props {
   summary: SummaryResponse | null;
@@ -170,7 +171,7 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
         <section className="surface-card">
           <div className="surface-card-head">
             <div className="row-flex" style={{ gap: 8 }}>
-              <Cloud size={14} className="sec" />
+              <ShardXIcon size={15} />
               <strong style={{ fontSize: 12.5 }}>ShardX Cloud API</strong>
               {shardx ? (
                 <span className="pill pill-green">подключён</span>
@@ -423,7 +424,7 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
                       style={{
                         border: '1px solid var(--border)',
                         borderRadius: 7,
-                        overflow: 'hidden',
+                        overflowX: 'auto',
                       }}
                     >
                       <table className="data-grid">
@@ -445,7 +446,7 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
                               <tr key={ord.order_id}>
                                 <td className="mono">
                                   #{ord.order_id}
-                                  {ord.tag && (
+                                  {ord.tag && ord.tag.trim().toLowerCase() !== 'none' && (
                                     <span className="pill" style={{ marginLeft: 6, fontSize: 10 }}>
                                       {ord.tag}
                                     </span>

@@ -20,9 +20,63 @@ import type {
 
 type Tab = 'proxies' | 'slots' | 'health' | 'integration' | 'settings';
 
+const TAB_TO_PATH: Record<Tab, string> = {
+  proxies: '/proxies',
+  slots: '/slots',
+  health: '/health',
+  integration: '/integration',
+  settings: '/providers',
+};
+
+function parseRouteFromLocation(): { tab: Tab; tag: string | null } {
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  const params = new URLSearchParams(window.location.search);
+  const tag = params.get('tag')?.trim() || null;
+
+  switch (path) {
+    case '/slots':
+      return { tab: 'slots', tag: null };
+    case '/health':
+      return { tab: 'health', tag: null };
+    case '/integration':
+      return { tab: 'integration', tag: null };
+    case '/providers':
+    case '/settings':
+      return { tab: 'settings', tag: null };
+    case '/proxies':
+    case '/':
+    default:
+      return { tab: 'proxies', tag };
+  }
+}
+
 export function App() {
-  const [tab, setTab] = useState<Tab>('proxies');
-  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const initialRoute = useMemo(() => parseRouteFromLocation(), []);
+  const [tab, setTab] = useState<Tab>(initialRoute.tab);
+  const [activeTag, setActiveTag] = useState<string | null>(initialRoute.tag);
+
+  const navigate = useCallback((nextTab: Tab, nextTag: string | null = null) => {
+    setTab(nextTab);
+    setActiveTag(nextTab === 'proxies' ? nextTag : null);
+    const basePath = TAB_TO_PATH[nextTab];
+    const url =
+      nextTab === 'proxies' && nextTag
+        ? `${basePath}?tag=${encodeURIComponent(nextTag)}`
+        : basePath;
+    if (window.location.pathname + window.location.search !== url) {
+      window.history.pushState(null, '', url);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRouteFromLocation();
+      setTab(next.tab);
+      setActiveTag(next.tag);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [projects, setProjects] = useState<ProjectView[]>([]);
@@ -171,10 +225,7 @@ export function App() {
           <button
             type="button"
             className={`nav-item ${tab === 'proxies' && !activeTag ? 'active' : ''}`}
-            onClick={() => {
-              setTab('proxies');
-              setActiveTag(null);
-            }}
+            onClick={() => navigate('proxies', null)}
           >
             <Server size={15} />
             <span>Прокси</span>
@@ -183,7 +234,7 @@ export function App() {
           <button
             type="button"
             className={`nav-item ${tab === 'slots' ? 'active' : ''}`}
-            onClick={() => setTab('slots')}
+            onClick={() => navigate('slots')}
           >
             <Layers size={15} />
             <span>Слоты и проекты</span>
@@ -192,7 +243,7 @@ export function App() {
           <button
             type="button"
             className={`nav-item ${tab === 'health' ? 'active' : ''}`}
-            onClick={() => setTab('health')}
+            onClick={() => navigate('health')}
           >
             <Activity size={15} />
             <span>Здоровье</span>
@@ -205,7 +256,7 @@ export function App() {
           <button
             type="button"
             className={`nav-item ${tab === 'integration' ? 'active' : ''}`}
-            onClick={() => setTab('integration')}
+            onClick={() => navigate('integration')}
           >
             <Terminal size={15} />
             <span>Интеграция</span>
@@ -213,7 +264,7 @@ export function App() {
           <button
             type="button"
             className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
-            onClick={() => setTab('settings')}
+            onClick={() => navigate('settings')}
           >
             <Settings size={15} />
             <span>Провайдеры и базы</span>
@@ -230,10 +281,7 @@ export function App() {
                 key={tag}
                 type="button"
                 className={`nav-item ${tab === 'proxies' && activeTag === tag ? 'active' : ''}`}
-                onClick={() => {
-                  setTab('proxies');
-                  setActiveTag(activeTag === tag ? null : tag);
-                }}
+                onClick={() => navigate('proxies', activeTag === tag ? null : tag)}
               >
                 <Hash size={13} className="muted" />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tag}</span>
@@ -291,7 +339,7 @@ export function App() {
                   summary.feeds.datacenter_cidrs > 0)
             )}
             activeTag={activeTag}
-            onClearTag={() => setActiveTag(null)}
+            onClearTag={() => navigate('proxies', null)}
             liveProgress={liveProgress}
             checkBanner={checkBanner}
             onRefresh={refreshAll}

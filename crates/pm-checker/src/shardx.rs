@@ -483,7 +483,8 @@ impl ShardXClient {
                         } else {
                             ProxyKind::StaticDc
                         };
-                        let resolved_tag = order_tag.or_else(|| detail.tag.clone());
+                        let resolved_tag = clean_shardx_tag(order_tag.as_deref())
+                            .or_else(|| clean_shardx_tag(detail.tag.as_deref()));
                         for p in proxies {
                             let (port, alt_port) = match self.preferred_protocol {
                                 ProxyProtocol::Socks5 => (p.socks_port, Some(p.http_port)),
@@ -493,9 +494,8 @@ impl ShardXClient {
                                 .or_else(|| detail.expires_at.as_deref().and_then(parse_shardx_dt));
                             let mut tags = vec!["shardx".to_string()];
                             if let Some(ref t) = resolved_tag {
-                                let clean = t.trim().to_ascii_lowercase();
-                                if !clean.is_empty() && !tags.contains(&clean) {
-                                    tags.push(clean);
+                                if !tags.contains(t) {
+                                    tags.push(t.clone());
                                 }
                             }
                             sync_items.push(ProviderProxySyncItem {
@@ -635,6 +635,15 @@ impl ProxyProviderAdapter for ShardXClient {
                 },
             }))
         })
+    }
+}
+
+pub fn clean_shardx_tag(raw: Option<&str>) -> Option<String> {
+    let clean = raw?.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean == "none" || clean == "null" {
+        None
+    } else {
+        Some(clean)
     }
 }
 
