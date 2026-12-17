@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[allow(dead_code)]
 mod icon;
 mod routes;
@@ -14,14 +16,16 @@ use pm_core::crypto::SecretVault;
 use pm_core::db::Store;
 use pm_dataplane::{ActiveTunnelRegistry, DataPlaneContext, DataPlaneMetrics, run_listener};
 use state::AppState;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::net::{SocketAddr, TcpStream as StdTcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,8 +43,8 @@ struct Cli {
     bind_ui: String,
 
     /// Directory for SQLite WAL database, master key, and offline Geo/IP-purity feeds
-    #[arg(long, env = "PM_DATA_DIR", default_value = "./data")]
-    data_dir: PathBuf,
+    #[arg(long, env = "PM_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 
     /// Run without system tray icon (default on Linux / Docker; opt-in on Windows)
     #[arg(long, env = "PM_HEADLESS", default_value_t = false)]
@@ -59,15 +63,79 @@ struct Cli {
     check_concurrency: usize,
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
-        .init();
-
+fn main() {
     let cli = Cli::parse();
+    let headless = cli.headless;
+    let data_dir = resolve_data_dir(cli.data_dir.clone());
+    init_logging(&data_dir, headless);
+
+    if let Err(err) = run(cli, data_dir.clone()) {
+        error!(error = %format!("{err:#}"), "proxy-manager fatal startup error");
+        let log_path = data_dir.join("proxy-manager.log");
+        show_fatal_error(&err, &log_path, headless);
+        std::process::exit(1);
+    }
+}
+
+fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    // Preserve existing local data folder next to executable or current working directory.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let candidate = exe_dir.join("data");
+            if candidate.join("proxy_manager.db").exists() {
+                return candidate;
+            }
+        }
+    }
+    let cwd_data = PathBuf::from("./data");
+    if cwd_data.join("proxy_manager.db").exists() {
+        return cwd_data;
+    }
+    // On Windows, default to %LOCALAPPDATA%\proxy-manager so double-click / autostart from System32 always works.
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("proxy-manager");
+        }
+    }
+    cwd_data
+}
+
+fn init_logging(data_dir: &Path, headless: bool) {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,sqlx=warn".into());
+
+    // On Windows GUI subsystem (non-headless), write logs to <data_dir>/proxy-manager.log.
+    #[cfg(windows)]
+    if !headless {
+        let _ = std::fs::create_dir_all(data_dir);
+        let log_path = data_dir.join("proxy-manager.log");
+        if let Ok(meta) = std::fs::metadata(&log_path) {
+            if meta.len() > 5 * 1024 * 1024 {
+                let _ = std::fs::write(&log_path, b"");
+            }
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+            return;
+        }
+    }
+
+    let _ = (data_dir, headless);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
+}
+
+fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
     let proxy_addr: SocketAddr = cli
         .bind_proxy
         .parse()
@@ -90,7 +158,26 @@ fn main() -> Result<()> {
     };
     let ui_url = format!("http://{}:{}", ui_display_host, ui_addr.port());
 
-    // Build TWO isolated Tokio runtimes so heavy bulk checks in Control Plane NEVER add jitter to Data Plane snipers!
+    // If launched interactively on Windows and another instance is already listening on ui_addr,
+    // simply open the existing Web UI in the browser and exit cleanly.
+    #[cfg(windows)]
+    if !cli.headless {
+        let probe_addr = SocketAddr::new(
+            if ui_addr.ip().is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                ui_addr.ip()
+            },
+            ui_addr.port(),
+        );
+        if StdTcpStream::connect_timeout(&probe_addr, Duration::from_millis(200)).is_ok() {
+            info!(ui = %ui_url, "Existing proxy-manager instance detected; opening Web UI");
+            let _ = open::that(&ui_url);
+            return Ok(());
+        }
+    }
+
+    // Build TWO isolated Tokio runtimes so heavy bulk checks in Control Plane NEVER add jitter to Data Plane snipers.
     let dp_runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("pm-dataplane")
         .worker_threads(2)
@@ -107,10 +194,18 @@ fn main() -> Result<()> {
 
     let shutdown = CancellationToken::new();
 
+    // Bind both listeners eagerly so port conflicts surface immediately as clear startup errors.
+    let dp_listener = dp_runtime
+        .block_on(TcpListener::bind(proxy_addr))
+        .with_context(|| format!("failed to bind Data Plane port {proxy_addr}"))?;
+    let ui_listener = cp_runtime
+        .block_on(TcpListener::bind(ui_addr))
+        .with_context(|| format!("failed to bind Control Plane UI port {ui_addr}"))?;
+
     // Initialize Vault, SQLite WAL Store, initial RoutingSnapshot, and Checker on Control Plane runtime.
     let (app_state, dp_ctx, dp_rx) = cp_runtime.block_on(async {
-        let vault = SecretVault::load_or_init(&cli.data_dir)?;
-        let db_path = cli.data_dir.join("proxy_manager.db");
+        let vault = SecretVault::load_or_init(&data_dir)?;
+        let db_path = data_dir.join("proxy_manager.db");
         let store = Store::connect(&db_path, vault, proxy_display.clone()).await?;
         let initial_snap = store.compile_routing_snapshot(1).await?;
 
@@ -120,7 +215,7 @@ fn main() -> Result<()> {
         let (dp_tx, dp_rx) = mpsc::channel(4096);
         let (sse_tx, _) = broadcast::channel(512);
 
-        let intel = Arc::new(OfflineIntelEngine::load(&cli.data_dir));
+        let intel = Arc::new(OfflineIntelEngine::load(&data_dir));
         let checker = CheckerService::new(store.clone(), intel, cli.check_concurrency);
 
         let state = AppState {
@@ -150,15 +245,8 @@ fn main() -> Result<()> {
     // Start Data Plane listener on its dedicated Tokio runtime.
     let dp_shutdown = shutdown.clone();
     dp_runtime.spawn(async move {
-        match TcpListener::bind(proxy_addr).await {
-            Ok(listener) => {
-                if let Err(e) = run_listener(listener, dp_ctx, dp_shutdown).await {
-                    tracing::error!(error = %e, "Data Plane listener exited with error");
-                }
-            }
-            Err(e) => {
-                tracing::error!(bind = %proxy_addr, error = %e, "Failed to bind Data Plane port");
-            }
+        if let Err(e) = run_listener(dp_listener, dp_ctx, dp_shutdown).await {
+            error!(error = %e, "Data Plane listener exited with error");
         }
     });
 
@@ -168,19 +256,12 @@ fn main() -> Result<()> {
     cp_runtime.spawn(async move {
         cp_state.spawn_background_tasks(dp_rx);
         let router = routes::build_router(cp_state);
-        match TcpListener::bind(ui_addr).await {
-            Ok(listener) => {
-                info!(ui = %ui_url, proxy = %proxy_display, "proxy-manager Control Plane ready");
-                let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-                    cp_shutdown.cancelled().await;
-                });
-                if let Err(e) = server.await {
-                    tracing::error!(error = %e, "Control Plane HTTP server error");
-                }
-            }
-            Err(e) => {
-                tracing::error!(bind = %ui_addr, error = %e, "Failed to bind Control Plane UI port");
-            }
+        info!(ui = %ui_url, proxy = %proxy_display, data_dir = %data_dir.display(), "proxy-manager Control Plane ready");
+        let server = axum::serve(ui_listener, router).with_graceful_shutdown(async move {
+            cp_shutdown.cancelled().await;
+        });
+        if let Err(e) = server.await {
+            error!(error = %e, "Control Plane HTTP server error");
         }
     });
 
@@ -212,7 +293,38 @@ fn main() -> Result<()> {
     }
 
     info!("Shutting down runtimes...");
-    dp_runtime.shutdown_timeout(std::time::Duration::from_secs(3));
-    cp_runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    dp_runtime.shutdown_timeout(Duration::from_secs(3));
+    cp_runtime.shutdown_timeout(Duration::from_secs(3));
     Ok(())
+}
+
+fn show_fatal_error(err: &anyhow::Error, log_path: &Path, headless: bool) {
+    let msg = format!(
+        "proxy-manager failed to start:\n\n{err:#}\n\nLog file:\n{}",
+        log_path.display()
+    );
+    eprintln!("{msg}");
+
+    #[cfg(windows)]
+    if !headless {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let wide_msg: Vec<u16> = OsStr::new(&msg).encode_wide().chain(Some(0)).collect();
+        let wide_title: Vec<u16> = OsStr::new("proxy-manager — Startup Error")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide_msg.as_ptr(),
+                wide_title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = headless;
 }

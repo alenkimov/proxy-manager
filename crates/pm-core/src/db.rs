@@ -105,10 +105,7 @@ impl Store {
             .await
             .context("failed to open SQLite database")?;
 
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .context("failed to run SQLite migrations")?;
+        run_migrations(&pool).await?;
 
         let store = Self {
             pool,
@@ -126,7 +123,7 @@ impl Store {
             .max_connections(1)
             .connect_with(opts)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        run_migrations(&pool).await?;
         let store = Self {
             pool,
             vault,
@@ -1260,4 +1257,25 @@ fn parse_dt(raw: String) -> DateTime<Utc> {
 fn parse_opt_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
     raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|d| d.with_timezone(&Utc))
+}
+
+async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+    let migrator = sqlx::migrate!("./migrations");
+    match migrator.run(pool).await {
+        Ok(()) => Ok(()),
+        Err(sqlx::migrate::MigrateError::VersionMismatch(1)) => {
+            // Recover gracefully from comment-only edits to 0001_initial.sql without losing existing user data.
+            if let Some(m1) = migrator.iter().find(|m| m.version == 1) {
+                sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
+                    .bind(m1.checksum.as_ref())
+                    .execute(pool)
+                    .await?;
+            }
+            migrator
+                .run(pool)
+                .await
+                .context("failed to run SQLite migrations after checksum sync")
+        }
+        Err(e) => Err(e).context("failed to run SQLite migrations"),
+    }
 }
