@@ -96,19 +96,7 @@ pub mod platform {
                     cp_handle.spawn(async move {
                         if let Ok(proxies) = st.store.list_proxies().await {
                             let ids: Vec<String> = proxies.into_iter().map(|p| p.id).collect();
-                            let sse = st.sse_tx.clone();
-                            st.checker
-                                .check_bulk(
-                                    ids,
-                                    pm_checker::CheckTier::Tier1Intel,
-                                    vec![],
-                                    move |p| {
-                                        let _ = sse.send(crate::state::SseMessage::CheckProgress(p));
-                                    },
-                                )
-                                .await;
-                            let _ = st.reload_snapshot().await;
-                            st.notify_change("proxies");
+                            let _ = st.start_check_job(ids, pm_checker::CheckTier::Tier1Intel, vec![]);
                         }
                     });
                 } else if ev.id == autostart_id {

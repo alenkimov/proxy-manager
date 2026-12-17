@@ -1,6 +1,7 @@
 use arc_swap::ArcSwap;
 use chrono::{Duration, Utc};
-use pm_checker::{CheckerService, ProxyCheckProgress};
+use dashmap::DashSet;
+use pm_checker::{CheckTier, CheckerService, ProxyCheckProgress};
 use pm_core::db::Store;
 use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus};
 use pm_core::snapshot::RoutingSnapshot;
@@ -30,6 +31,7 @@ pub struct AppState {
     pub metrics: Arc<DataPlaneMetrics>,
     pub registry: Arc<ActiveTunnelRegistry>,
     pub checker: CheckerService,
+    pub in_flight_checks: Arc<DashSet<String>>,
     pub sse_tx: broadcast::Sender<SseMessage>,
     pub allow_private_rotation: bool,
     pub ui_url: String,
@@ -50,6 +52,53 @@ impl AppState {
         let _ = self.sse_tx.send(SseMessage::DataChanged {
             resource: resource.to_string(),
         });
+    }
+
+    /// Deduplicated check launcher: atomically filters out any proxy IDs already being checked
+    /// so spamming "Check" never spawns duplicate concurrent probes or burns IP-API quotas.
+    /// Returns `(started_ids, skipped_in_flight_count)`.
+    pub fn start_check_job(
+        &self,
+        requested_ids: Vec<String>,
+        tier: CheckTier,
+        domains: Vec<String>,
+    ) -> (Vec<String>, usize) {
+        let mut to_run = Vec::with_capacity(requested_ids.len());
+        let mut skipped = 0usize;
+        for id in requested_ids {
+            if self.in_flight_checks.insert(id.clone()) {
+                to_run.push(id);
+            } else {
+                skipped += 1;
+            }
+        }
+        if to_run.is_empty() {
+            return (to_run, skipped);
+        }
+
+        let started = to_run.clone();
+        let st = self.clone();
+        tokio::spawn(async move {
+            let sse = st.sse_tx.clone();
+            let in_flight = st.in_flight_checks.clone();
+            let ids_for_cleanup = to_run.clone();
+
+            st.checker
+                .check_bulk(to_run, tier, domains, move |prog| {
+                    in_flight.remove(&prog.proxy_id);
+                    let _ = sse.send(SseMessage::CheckProgress(prog));
+                })
+                .await;
+
+            // Safety cleanup in case any item errored before callback
+            for id in ids_for_cleanup {
+                st.in_flight_checks.remove(&id);
+            }
+            let _ = st.reload_snapshot().await;
+            st.notify_change("proxies");
+        });
+
+        (started, skipped)
     }
 
     pub async fn compute_summary(&self) -> anyhow::Result<DashboardSummary> {

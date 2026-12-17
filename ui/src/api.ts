@@ -56,7 +56,12 @@ export const api = {
   revealProxy: (id: string) =>
     apiFetch<RevealedProxySecret>(`/proxies/${encodeURIComponent(id)}/reveal`, { method: 'POST' }),
   checkProxies: (proxy_ids: string[], tier: CheckTier, domains: string[] = []) =>
-    apiFetch<{ started: boolean; total: number }>('/proxies/check', {
+    apiFetch<{
+      started: boolean;
+      total: number;
+      skipped_in_flight: number;
+      started_ids: string[];
+    }>('/proxies/check', {
       method: 'POST',
       body: JSON.stringify({ proxy_ids, tier, domains }),
     }),

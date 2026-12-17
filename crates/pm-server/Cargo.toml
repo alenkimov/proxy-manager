@@ -14,6 +14,7 @@ arc-swap.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+dashmap.workspace = true
 mime_guess.workspace = true
 open.workspace = true
 pm-checker = { path = "../pm-checker" }

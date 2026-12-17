@@ -106,14 +106,14 @@ export function ProxiesView({
     });
   };
 
-  // Check tier state & per-row quick ping spinner
+  // Check tier state & unified in-flight check lock across Ping cell, row Check, Inspector, and Bulk Check
   const [checkTier, setCheckTier] = useState<CheckTier>('tier1_intel');
   const [probeDomains, setProbeDomains] = useState('');
-  const [pingingIds, setPingingIds] = useState<Set<string>>(new Set());
+  const [checkingIds, setCheckingIds] = useState<Set<string>>(new Set());
 
-  // Clear per-row ping spinner once SSE progress arrives for that proxy
+  // Clear per-row checking spinner once SSE progress arrives for that proxy
   useEffect(() => {
-    setPingingIds((prev) => {
+    setCheckingIds((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
       const next = new Set(prev);
@@ -127,24 +127,35 @@ export function ProxiesView({
     });
   }, [liveProgress]);
 
-  const handleQuickPing = async (proxyId: string) => {
-    setPingingIds((prev) => {
+  const markChecking = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setCheckingIds((prev) => {
       const next = new Set(prev);
-      next.add(proxyId);
+      ids.forEach((id) => next.add(id));
       return next;
     });
+    setTimeout(() => {
+      setCheckingIds((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const id of ids) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }, 25000);
+  };
+
+  const handleQuickPing = async (proxyId: string) => {
+    if (checkingIds.has(proxyId)) return;
+    markChecking([proxyId]);
     try {
-      await api.checkProxies([proxyId], 'tier0_liveness', []);
-      setTimeout(() => {
-        setPingingIds((prev) => {
-          if (!prev.has(proxyId)) return prev;
-          const next = new Set(prev);
-          next.delete(proxyId);
-          return next;
-        });
-      }, 15000);
+      const res = await api.checkProxies([proxyId], 'tier0_liveness', []);
+      if (!res.started && res.skipped_in_flight > 0) {
+        onToast('Эта прокси уже проверяется');
+      }
     } catch (e) {
-      setPingingIds((prev) => {
+      setCheckingIds((prev) => {
         const next = new Set(prev);
         next.delete(proxyId);
         return next;
@@ -275,13 +286,26 @@ export function ProxiesView({
   };
 
   const runCheck = async (ids: string[]) => {
+    const targetIds = ids.length > 0 ? ids : proxies.map((p) => p.id);
+    const notBusy = targetIds.filter((id) => !checkingIds.has(id));
+    if (notBusy.length === 0) {
+      onToast('Проверка уже идёт');
+      return;
+    }
+    markChecking(notBusy);
     try {
       const domains = probeDomains
         .split(/[,\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await api.checkProxies(ids, checkTier, domains);
-      onToast(`Чек запущен (${res.total} прокси · ${checkTier})`);
+      const res = await api.checkProxies(notBusy, checkTier, domains);
+      if (res.total === 0) {
+        onToast('Проверка уже идёт');
+      } else if (res.skipped_in_flight > 0) {
+        onToast(`Чек запущен (${res.total}, пропущено уже в работе: ${res.skipped_in_flight})`);
+      } else {
+        onToast(`Чек запущен (${res.total} прокси · ${tierShortLabel(checkTier)})`);
+      }
     } catch (e) {
       onToast(`Ошибка: ${(e as Error).message}`);
     }
@@ -472,10 +496,10 @@ export function ProxiesView({
             type="button"
             className="btn"
             onClick={() => runCheck([])}
-            disabled={proxies.length === 0}
+            disabled={proxies.length === 0 || (proxies.length > 0 && proxies.every((p) => checkingIds.has(p.id)))}
             title="Прочекать все прокси"
           >
-            <RefreshCw size={13} /> Чек
+            <RefreshCw size={13} className={checkingIds.size > 0 ? 'pm-spin' : undefined} /> Чек
           </button>
 
           {/* Octo-style column visibility toggle */}
@@ -658,10 +682,10 @@ export function ProxiesView({
                               type="button"
                               className="ping-btn mono"
                               title="Клик — проверить пинг (Tier 0)"
-                              disabled={pingingIds.has(p.id)}
+                              disabled={checkingIds.has(p.id)}
                               onClick={() => handleQuickPing(p.id)}
                             >
-                              {pingingIds.has(p.id) ? (
+                              {checkingIds.has(p.id) ? (
                                 <RefreshCw size={12} className="pm-spin muted" />
                               ) : ping != null ? (
                                 <span
@@ -768,10 +792,11 @@ export function ProxiesView({
                             <button
                               type="button"
                               className="btn-icon"
-                              title="Проверить"
+                              title={checkingIds.has(p.id) ? 'Проверяется...' : 'Проверить'}
+                              disabled={checkingIds.has(p.id)}
                               onClick={() => runCheck([p.id])}
                             >
-                              <RefreshCw size={13} />
+                              <RefreshCw size={13} className={checkingIds.has(p.id) ? 'pm-spin' : undefined} />
                             </button>
                             <button
                               type="button"
@@ -839,6 +864,7 @@ export function ProxiesView({
           <ProxyInspectorDrawer
             proxy={inspectedProxy}
             boundSlots={inspectedSlots}
+            isChecking={checkingIds.has(inspectedProxy.id)}
             onClose={() => setInspectedId(null)}
             onCheck={() => runCheck([inspectedProxy.id])}
             onSwapAll={() => openSwapAllPreview(inspectedProxy)}
@@ -1077,6 +1103,7 @@ export function ProxiesView({
 interface DrawerProps {
   proxy: ProxyView;
   boundSlots: SlotView[];
+  isChecking: boolean;
   onClose: () => void;
   onCheck: () => void;
   onSwapAll: () => void;
@@ -1089,6 +1116,7 @@ interface DrawerProps {
 function ProxyInspectorDrawer({
   proxy,
   boundSlots,
+  isChecking,
   onClose,
   onCheck,
   onSwapAll,
@@ -1175,8 +1203,9 @@ function ProxyInspectorDrawer({
       <div className="inspector-body">
         {/* Quick Actions */}
         <div className="row-flex">
-          <button type="button" className="btn btn-xs" onClick={onCheck}>
-            <RefreshCw size={12} /> Чек
+          <button type="button" className="btn btn-xs" disabled={isChecking} onClick={onCheck}>
+            <RefreshCw size={12} className={isChecking ? 'pm-spin' : undefined} />{' '}
+            {isChecking ? 'Чек...' : 'Чек'}
           </button>
           <button type="button" className="btn btn-xs" onClick={onSwapAll}>
             <ArrowLeftRight size={12} /> Hot-Swap

@@ -1,4 +1,4 @@
-use crate::state::{AppState, SseMessage};
+use crate::state::AppState;
 use crate::ui_embed::serve_ui;
 use axum::{
     Json, Router,
@@ -211,18 +211,7 @@ async fn import_proxies(
     state.notify_change("proxies");
 
     if req.auto_check && !report.proxy_ids.is_empty() {
-        let ids = report.proxy_ids.clone();
-        let st = state.clone();
-        tokio::spawn(async move {
-            let sse = st.sse_tx.clone();
-            st.checker
-                .check_bulk(ids, CheckTier::Tier1Intel, vec![], move |prog| {
-                    let _ = sse.send(SseMessage::CheckProgress(prog));
-                })
-                .await;
-            let _ = st.reload_snapshot().await;
-            st.notify_change("proxies");
-        });
+        let _ = state.start_check_job(report.proxy_ids.clone(), CheckTier::Tier1Intel, vec![]);
     }
 
     Ok(Json(serde_json::json!({
@@ -258,22 +247,13 @@ async fn check_proxies(
     } else {
         req.proxy_ids
     };
-    let count = ids.len();
-    let st = state.clone();
-    tokio::spawn(async move {
-        let sse = st.sse_tx.clone();
-        st.checker
-            .check_bulk(ids, req.tier, req.domains, move |prog| {
-                let _ = sse.send(SseMessage::CheckProgress(prog));
-            })
-            .await;
-        let _ = st.reload_snapshot().await;
-        st.notify_change("proxies");
-    });
+    let (started_ids, skipped_in_flight) = state.start_check_job(ids, req.tier, req.domains);
 
     Ok(Json(serde_json::json!({
-        "started": true,
-        "total": count,
+        "started": !started_ids.is_empty(),
+        "total": started_ids.len(),
+        "skipped_in_flight": skipped_in_flight,
+        "started_ids": started_ids,
         "tier": req.tier,
     })))
 }

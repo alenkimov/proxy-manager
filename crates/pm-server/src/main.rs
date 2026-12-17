@@ -10,6 +10,7 @@ mod ui_embed;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use clap::Parser;
+use dashmap::DashSet;
 use pm_checker::CheckerService;
 use pm_checker::intel::OfflineIntelEngine;
 use pm_core::crypto::SecretVault;
@@ -225,6 +226,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             metrics: metrics.clone(),
             registry: registry.clone(),
             checker,
+            in_flight_checks: Arc::new(DashSet::new()),
             sse_tx,
             allow_private_rotation: cli.allow_private_rotation,
             ui_url: ui_url.clone(),
