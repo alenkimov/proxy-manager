@@ -208,6 +208,31 @@ export function ProxiesView({
   const [bulkTagInput, setBulkTagInput] = useState('');
   const [bulkMetaOpen, setBulkMetaOpen] = useState(false);
   const [bulkMetaSlots, setBulkMetaSlots] = useState('');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [confirmDeleteIds, setConfirmDeleteIds] = useState<string[]>([]);
+
+  // Drag-to-select state (click & drag down/up across checkbox column)
+  const dragSelectRef = useRef<{
+    mode: 'select' | 'deselect';
+    startIdx: number;
+    baseSelected: Set<string>;
+  } | null>(null);
+  const [isDragSelecting, setIsDragSelecting] = useState(false);
+
+  useEffect(() => {
+    const endDrag = () => {
+      if (dragSelectRef.current) {
+        dragSelectRef.current = null;
+        setIsDragSelecting(false);
+      }
+    };
+    window.addEventListener('mouseup', endDrag);
+    window.addEventListener('blur', endDrag);
+    return () => {
+      window.removeEventListener('mouseup', endDrag);
+      window.removeEventListener('blur', endDrag);
+    };
+  }, []);
 
   // Clear per-row checking spinner once SSE progress arrives
   useEffect(() => {
@@ -236,27 +261,6 @@ export function ProxiesView({
       window.removeEventListener('scroll', close, true);
     };
   }, [ctxMenu]);
-
-  // Keyboard shortcuts: `/` focuses search, `Esc` closes menus/inspector/selection
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inField =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if (e.key === '/' && !inField) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if (e.key === 'Escape' && !inField) {
-        if (ctxMenu) setCtxMenu(null);
-        else if (colsOpen) setColsOpen(false);
-        else if (inspectedId) setInspectedId(null);
-        else if (selected.size > 0) setSelected(new Set());
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [ctxMenu, colsOpen, inspectedId, selected.size]);
 
   const markChecking = (ids: string[]) => {
     if (ids.length === 0) return;
@@ -498,23 +502,58 @@ export function ProxiesView({
     return m;
   }, [filteredAndSorted]);
 
-  const handleCheckboxClick = (idx: number, id: string, shiftKey: boolean) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (shiftKey && lastClickIndexRef.current !== null) {
+  const handleCheckboxMouseDown = (
+    e: React.MouseEvent,
+    idx: number,
+    id: string
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.shiftKey && lastClickIndexRef.current !== null) {
+      setSelected((prev) => {
+        const next = new Set(prev);
         const [start, end] =
-          idx > lastClickIndexRef.current
-            ? [lastClickIndexRef.current, idx]
-            : [idx, lastClickIndexRef.current];
+          idx > lastClickIndexRef.current!
+            ? [lastClickIndexRef.current!, idx]
+            : [idx, lastClickIndexRef.current!];
         for (let i = start; i <= end; i++) {
           if (filteredAndSorted[i]) next.add(filteredAndSorted[i].id);
         }
-      } else {
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-      }
+        return next;
+      });
+      lastClickIndexRef.current = idx;
+      return;
+    }
+
+    const mode: 'select' | 'deselect' = selected.has(id) ? 'deselect' : 'select';
+    const baseSelected = new Set(selected);
+    dragSelectRef.current = { mode, startIdx: idx, baseSelected };
+    setIsDragSelecting(true);
+    lastClickIndexRef.current = idx;
+
+    setSelected(() => {
+      const next = new Set(baseSelected);
+      if (mode === 'select') next.add(id);
+      else next.delete(id);
       return next;
     });
+  };
+
+  const handleRowMouseEnter = (idx: number) => {
+    const drag = dragSelectRef.current;
+    if (!drag) return;
+    const [start, end] =
+      idx >= drag.startIdx ? [drag.startIdx, idx] : [idx, drag.startIdx];
+    const next = new Set(drag.baseSelected);
+    for (let i = start; i <= end; i++) {
+      const item = filteredAndSorted[i];
+      if (!item) continue;
+      if (drag.mode === 'select') next.add(item.id);
+      else next.delete(item.id);
+    }
+    setSelected(next);
     lastClickIndexRef.current = idx;
   };
 
@@ -552,15 +591,25 @@ export function ProxiesView({
     onRefresh();
   };
 
-  const handleBulkDelete = async () => {
-    const ids = Array.from(selected);
+  const handleBulkDeleteIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
     for (const id of ids) {
       await api.deleteProxy(id);
     }
-    if (inspectedId && selected.has(inspectedId)) setInspectedId(null);
-    setSelected(new Set());
+    const idSet = new Set(ids);
+    if (inspectedId && idSet.has(inspectedId)) setInspectedId(null);
+    setSelected((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+    setConfirmDeleteIds([]);
     onToast(`Удалено прокси: ${ids.length}`);
     onRefresh();
+  };
+
+  const handleBulkDelete = () => {
+    handleBulkDeleteIds(Array.from(selected));
   };
 
   const handleBulkAddTag = async () => {
@@ -699,6 +748,206 @@ export function ProxiesView({
 
   const visibleColCount =
     3 + (Object.values(columns).filter(Boolean).length);
+
+  // Full Desktop Keyboard QoL (Ctrl+F, Ctrl+A, Ctrl+C, ↑/↓/J/K, Space, R, I, T, Delete, ?, Esc)
+  const anyModalOpen =
+    importOpen ||
+    bulkTagOpen ||
+    bulkMetaOpen ||
+    Boolean(swapModal) ||
+    Boolean(revealModal) ||
+    shortcutsOpen ||
+    confirmDeleteIds.length > 0;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inField =
+        Boolean(target) &&
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable);
+      const mod = e.ctrlKey || e.metaKey;
+      const code = e.code;
+
+      // Ctrl+F / Cmd+F (works in both EN and RU keyboard layouts via e.code)
+      if (mod && !e.altKey && code === 'KeyF' && !anyModalOpen) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      // Escape inside search input: clear search or blur
+      if (e.key === 'Escape' && target === searchInputRef.current) {
+        e.preventDefault();
+        if (search) setSearch('');
+        else searchInputRef.current?.blur();
+        return;
+      }
+
+      if (inField || anyModalOpen) return;
+
+      // Ctrl+A / Cmd+A -> select all visible proxies (or toggle off if all already selected)
+      if (mod && !e.altKey && code === 'KeyA') {
+        e.preventDefault();
+        if (filteredAndSorted.length === 0) return;
+        if (selected.size === filteredAndSorted.length) {
+          setSelected(new Set());
+        } else {
+          setSelected(new Set(filteredAndSorted.map((p) => p.id)));
+          onToast(`Выбрано прокси: ${filteredAndSorted.length}`);
+        }
+        return;
+      }
+
+      // Ctrl+C / Cmd+C (when user hasn't manually highlighted text) -> copy selected or inspected host:port
+      if (mod && !e.altKey && code === 'KeyC') {
+        const textSel = window.getSelection()?.toString() ?? '';
+        if (textSel.length > 0) return;
+        const targets =
+          selected.size > 0
+            ? filteredAndSorted.filter((p) => selected.has(p.id))
+            : inspectedProxy
+            ? [inspectedProxy]
+            : [];
+        if (targets.length > 0) {
+          e.preventDefault();
+          const lines = targets.map((p) => `${p.host}:${p.port}`);
+          navigator.clipboard.writeText(lines.join('\n'));
+          onToast(
+            targets.length === 1
+              ? `Скопировано ${lines[0]}`
+              : `Скопировано адресов: ${lines.length}`
+          );
+        }
+        return;
+      }
+
+      if (mod || e.altKey) return;
+
+      // `/` focuses search
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      // `?` opens shortcuts cheat sheet
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
+      // `Esc` layered dismiss
+      if (e.key === 'Escape') {
+        if (ctxMenu) setCtxMenu(null);
+        else if (colsOpen) setColsOpen(false);
+        else if (inspectedId) setInspectedId(null);
+        else if (selected.size > 0) setSelected(new Set());
+        return;
+      }
+
+      // `↑`/`↓` or `j`/`k` navigate inspected proxy row
+      if (e.key === 'ArrowDown' || code === 'KeyJ') {
+        if (filteredAndSorted.length === 0) return;
+        e.preventDefault();
+        const curIdx = inspectedId ? flatRowIndexMap.get(inspectedId) ?? -1 : -1;
+        const nextIdx = Math.min(filteredAndSorted.length - 1, curIdx + 1);
+        setInspectedId(filteredAndSorted[nextIdx].id);
+        return;
+      }
+      if (e.key === 'ArrowUp' || code === 'KeyK') {
+        if (filteredAndSorted.length === 0) return;
+        e.preventDefault();
+        const curIdx = inspectedId
+          ? flatRowIndexMap.get(inspectedId) ?? filteredAndSorted.length
+          : filteredAndSorted.length;
+        const prevIdx = Math.max(0, curIdx - 1);
+        setInspectedId(filteredAndSorted[prevIdx].id);
+        return;
+      }
+
+      // `Space` toggles selection checkbox of currently inspected proxy
+      if (e.key === ' ' && inspectedId) {
+        e.preventDefault();
+        setSelected((prev) => {
+          const next = new Set(prev);
+          if (next.has(inspectedId)) next.delete(inspectedId);
+          else next.add(inspectedId);
+          return next;
+        });
+        return;
+      }
+
+      // `r` checks selected proxies (or currently inspected proxy)
+      if (code === 'KeyR') {
+        const ids =
+          selected.size > 0
+            ? Array.from(selected)
+            : inspectedId
+            ? [inspectedId]
+            : [];
+        if (ids.length > 0) {
+          e.preventDefault();
+          runCheckWithTier(ids, checkTier);
+        }
+        return;
+      }
+
+      // `i` opens bulk import modal
+      if (code === 'KeyI') {
+        e.preventDefault();
+        setImportOpen(true);
+        return;
+      }
+
+      // `t` adds tags (bulk modal if multiple selected, inline input if inspected)
+      if (code === 'KeyT') {
+        if (selected.size > 0) {
+          e.preventDefault();
+          setBulkTagOpen(true);
+        } else if (inspectedId) {
+          e.preventDefault();
+          setInlineTagProxyId(inspectedId);
+          setInlineTagVal('');
+        }
+        return;
+      }
+
+      // `Delete` / `Backspace` prompts delete confirmation for selected or inspected proxy
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const ids =
+          selected.size > 0
+            ? Array.from(selected)
+            : inspectedId
+            ? [inspectedId]
+            : [];
+        if (ids.length > 0) {
+          e.preventDefault();
+          setConfirmDeleteIds(ids);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    anyModalOpen,
+    search,
+    filteredAndSorted,
+    selected,
+    inspectedId,
+    inspectedProxy,
+    flatRowIndexMap,
+    ctxMenu,
+    colsOpen,
+    checkTier,
+    checkingIds,
+  ]);
 
   return (
     <>
@@ -863,7 +1112,7 @@ export function ProxiesView({
 
       {/* Split Workspace */}
       <div className="split-body">
-        <div className="table-pane">
+        <div className={`table-pane ${isDragSelecting ? 'is-drag-selecting' : ''}`}>
           <div tabIndex={0} role="region" aria-label="Таблица прокси" className="grid-scroll">
             {filteredAndSorted.length === 0 ? (
               <div className="empty-state">
@@ -1000,6 +1249,7 @@ export function ProxiesView({
                                 className={
                                   isInspected ? 'row-inspected' : isSelected ? 'row-selected' : undefined
                                 }
+                                onMouseEnter={() => handleRowMouseEnter(idx)}
                                 onClick={() => setInspectedId(isInspected ? null : p.id)}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
@@ -1009,16 +1259,16 @@ export function ProxiesView({
                                 }}
                               >
                                 <td
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleCheckboxClick(idx, p.id, e.shiftKey);
-                                  }}
+                                  className="cb-cell"
+                                  onMouseDown={(e) => handleCheckboxMouseDown(e, idx, p.id)}
+                                  onClick={(e) => e.stopPropagation()}
                                 >
                                   <input
                                     type="checkbox"
                                     aria-label={`Выбрать ${p.label}`}
                                     checked={isSelected}
-                                    onChange={() => {}}
+                                    readOnly
+                                    style={{ pointerEvents: 'none' }}
                                   />
                                 </td>
 
@@ -1460,6 +1710,15 @@ export function ProxiesView({
                 {refreshingFeeds ? 'Загрузка баз...' : 'Скачать офлайн-базы чистоты'}
               </button>
             )}
+            <button
+              type="button"
+              className="footer-link-btn"
+              style={{ marginLeft: feedsLoaded ? 'auto' : 12, color: 'var(--text-muted)' }}
+              onClick={() => setShortcutsOpen(true)}
+              title="Показать все горячие клавиши (?)"
+            >
+              Клавиши (?)
+            </button>
           </footer>
 
           {/* Floating Bulk Action Dock — scoped strictly to table-pane */}
@@ -1883,6 +2142,130 @@ export function ProxiesView({
             </button>
           </>
         )}
+      </ModalDialog>
+
+      {/* Keyboard Delete Confirmation Modal */}
+      <ModalDialog
+        open={confirmDeleteIds.length > 0}
+        title={`Удалить ${confirmDeleteIds.length === 1 ? 'прокси' : `${confirmDeleteIds.length} прокси`}?`}
+        onClose={() => setConfirmDeleteIds([])}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setConfirmDeleteIds([])}>
+              Отмена
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => handleBulkDeleteIds(confirmDeleteIds)}
+            >
+              <Trash2 size={13} /> Удалить ({confirmDeleteIds.length})
+            </button>
+          </>
+        }
+      >
+        <p className="sec" style={{ margin: 0, fontSize: 12.5 }}>
+          Активные туннели на выбранных прокси будут закрыты, а записи удалены из локальной базы.
+        </p>
+      </ModalDialog>
+
+      {/* Keyboard Shortcuts Cheat Sheet Modal */}
+      <ModalDialog
+        open={shortcutsOpen}
+        title="Горячие клавиши и выделение"
+        onClose={() => setShortcutsOpen(false)}
+        footer={
+          <button type="button" className="btn btn-primary" onClick={() => setShortcutsOpen(false)}>
+            Понятно
+          </button>
+        }
+      >
+        <div className="shortcut-list">
+          <div className="shortcut-row">
+            <span className="sec">Поиск по таблице</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Ctrl</kbd>
+              <kbd className="kbd">F</kbd>
+              <span className="muted">/</span>
+              <kbd className="kbd">/</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Выделить все прокси</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Ctrl</kbd>
+              <kbd className="kbd">A</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Протянуть выделение</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Зажать □</kbd>
+              <span className="muted">или</span>
+              <kbd className="kbd">Shift</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Копировать host:port</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Ctrl</kbd>
+              <kbd className="kbd">C</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Навигация по строкам</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">↑</kbd>
+              <kbd className="kbd">↓</kbd>
+              <span className="muted">/</span>
+              <kbd className="kbd">J</kbd>
+              <kbd className="kbd">K</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Выбрать активную строку</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Space</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Прочекать выбранные</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">R</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Добавить тег</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">T</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Импорт прокси</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">I</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Удалить выбранные</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Del</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Переключение вкладок</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Alt</kbd>
+              <kbd className="kbd">1..5</kbd>
+            </span>
+          </div>
+          <div className="shortcut-row">
+            <span className="sec">Закрыть / снять выбор</span>
+            <span className="shortcut-keys">
+              <kbd className="kbd">Esc</kbd>
+            </span>
+          </div>
+        </div>
       </ModalDialog>
     </>
   );

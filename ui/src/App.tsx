@@ -77,6 +77,27 @@ export function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // Global tab navigation shortcuts: Alt+1 .. Alt+5
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const map: Record<string, Tab> = {
+        '1': 'proxies',
+        '2': 'slots',
+        '3': 'health',
+        '4': 'integration',
+        '5': 'settings',
+      };
+      const target = map[e.key];
+      if (target) {
+        e.preventDefault();
+        navigate(target, null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [navigate]);
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [projects, setProjects] = useState<ProjectView[]>([]);

@@ -1604,6 +1604,11 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
 
+                // Clean up legacy 'none' tag from earlier provider syncs if present.
+                sqlx::query("DELETE FROM proxy_tags WHERE proxy_id = ? AND tag = 'none'")
+                    .bind(&existing_id)
+                    .execute(&self.pool)
+                    .await?;
                 for tag in &item.tags {
                     let clean = tag.trim().to_ascii_lowercase();
                     if !clean.is_empty() {
