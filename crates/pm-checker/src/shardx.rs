@@ -655,12 +655,16 @@ pub fn parse_shardx_dt(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
     }
-    // Fallback for `YYYY-MM-DD HH:MM:SS` or `YYYY-MM-DDTHH:MM:SS` without timezone suffix (treat as UTC).
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(naive.and_utc());
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
-        return Some(naive.and_utc());
+    // ShardX commonly returns naive UTC timestamps with fractional seconds like `2026-12-24T09:28:00.535530`.
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(naive.and_utc());
+        }
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return date.and_hms_opt(23, 59, 59).map(|d| d.and_utc());
@@ -694,5 +698,7 @@ mod tests {
         assert_eq!(parsed.data[0].signature.as_deref(), Some("win11"));
         assert!(parse_shardx_dt(&parsed.data[0].until).is_some());
         assert!(parse_shardx_dt("2026-05-15 12:00:00").is_some());
+        assert!(parse_shardx_dt("2026-12-24T09:28:00.535530").is_some());
+        assert!(parse_shardx_dt("2026-12-24 09:28:00.535530").is_some());
     }
 }
