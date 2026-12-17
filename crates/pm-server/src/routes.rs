@@ -437,7 +437,19 @@ async fn create_project(
     State(state): State<AppState>,
     Json(input): Json<CreateProjectInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let project = state.store.create_project(input).await?;
+    let project = match state.store.create_project(input).await {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE constraint failed") {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "project with this slug already exists".into(),
+                ));
+            }
+            return Err(err.into());
+        }
+    };
     let _ = state.reload_snapshot().await;
     state.notify_change("projects");
     Ok(Json(serde_json::json!({ "project": project })))
