@@ -692,6 +692,11 @@ export function ProxiesView({
     }
   };
 
+  const hasAnyProviderProxy = useMemo(
+    () => proxies.some((p) => p.provider_meta?.provider_kind != null),
+    [proxies]
+  );
+
   const visibleColCount =
     3 + (Object.values(columns).filter(Boolean).length);
 
@@ -1017,34 +1022,53 @@ export function ProxiesView({
                                   />
                                 </td>
 
-                                {/* Proxy cell — ZERO duplicate host:port! */}
+                                {/* Proxy cell — Service icon -> Protocol -> IP:port (clean vertical alignment) */}
                                 <td>
                                   <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 8 }}>
                                     <StatusDot status={effStatus} />
                                     <div style={{ minWidth: 0 }}>
                                       <div className="proxy-primary-line">
+                                        {hasAnyProviderProxy && (
+                                          <span
+                                            className="sec"
+                                            style={{
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              width: 14,
+                                              flexShrink: 0,
+                                            }}
+                                            title={
+                                              p.provider_meta?.provider_kind === 'shardx'
+                                                ? `ShardX${
+                                                    p.provider_meta.order_id
+                                                      ? ` #${p.provider_meta.order_id}`
+                                                      : ''
+                                                  }`
+                                                : undefined
+                                            }
+                                          >
+                                            {p.provider_meta?.provider_kind === 'shardx' && (
+                                              <ShardXIcon size={12} />
+                                            )}
+                                          </span>
+                                        )}
+                                        <span
+                                          className="pill mono"
+                                          style={{
+                                            fontSize: 10,
+                                            minWidth: 38,
+                                            justifyContent: 'center',
+                                          }}
+                                        >
+                                          {p.protocol}
+                                        </span>
                                         {hasCustomLabel ? (
                                           <span style={{ fontWeight: 500 }}>{p.label}</span>
                                         ) : (
                                           <span className="mono">
                                             <span style={{ fontWeight: 500 }}>{p.host}</span>
                                             <span className="muted">:{p.port}</span>
-                                          </span>
-                                        )}
-                                        <span className="pill" style={{ fontSize: 10 }}>
-                                          {p.protocol}
-                                        </span>
-                                        {p.provider_meta?.provider_kind === 'shardx' && (
-                                          <span
-                                            className="muted"
-                                            style={{ display: 'inline-flex', alignItems: 'center' }}
-                                            title={`ShardX${
-                                              p.provider_meta.order_id
-                                                ? ` #${p.provider_meta.order_id}`
-                                                : ''
-                                            }`}
-                                          >
-                                            <ShardXIcon size={11} />
                                           </span>
                                         )}
                                         {p.has_rotation_url && (
