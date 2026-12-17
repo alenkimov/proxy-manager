@@ -589,7 +589,7 @@ impl Store {
                 asn_org = COALESCE(excluded.asn_org, proxy_intel.asn_org),
                 ip_type = COALESCE(excluded.ip_type, proxy_intel.ip_type),
                 fraud_score = COALESCE(excluded.fraud_score, proxy_intel.fraud_score),
-                blocklist_hits_json = excluded.blocklist_hits_json,
+                blocklist_hits_json = CASE WHEN excluded.fraud_score IS NOT NULL THEN excluded.blocklist_hits_json ELSE proxy_intel.blocklist_hits_json END,
                 ping_ms = COALESCE(excluded.ping_ms, proxy_intel.ping_ms),
                 connect_ms = COALESCE(excluded.connect_ms, proxy_intel.connect_ms),
                 dns_ok = excluded.dns_ok,

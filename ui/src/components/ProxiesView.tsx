@@ -106,9 +106,52 @@ export function ProxiesView({
     });
   };
 
-  // Check tier state
+  // Check tier state & per-row quick ping spinner
   const [checkTier, setCheckTier] = useState<CheckTier>('tier1_intel');
   const [probeDomains, setProbeDomains] = useState('');
+  const [pingingIds, setPingingIds] = useState<Set<string>>(new Set());
+
+  // Clear per-row ping spinner once SSE progress arrives for that proxy
+  useEffect(() => {
+    setPingingIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of prev) {
+        if (liveProgress[id]) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [liveProgress]);
+
+  const handleQuickPing = async (proxyId: string) => {
+    setPingingIds((prev) => {
+      const next = new Set(prev);
+      next.add(proxyId);
+      return next;
+    });
+    try {
+      await api.checkProxies([proxyId], 'tier0_liveness', []);
+      setTimeout(() => {
+        setPingingIds((prev) => {
+          if (!prev.has(proxyId)) return prev;
+          const next = new Set(prev);
+          next.delete(proxyId);
+          return next;
+        });
+      }, 15000);
+    } catch (e) {
+      setPingingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(proxyId);
+        return next;
+      });
+      onToast(`Ошибка пинга: ${(e as Error).message}`);
+    }
+  };
 
   // Bulk Import modal
   const [importOpen, setImportOpen] = useState(false);
@@ -605,23 +648,38 @@ export function ProxiesView({
                           </td>
                         )}
                         {columns.latency && (
-                          <td className="mono">
-                            {ping != null ? (
-                              <span
-                                style={{
-                                  color:
-                                    ping < 120
-                                      ? 'var(--green)'
-                                      : ping < 350
-                                      ? 'var(--text)'
-                                      : 'var(--amber)',
-                                }}
-                              >
-                                {ping} ms
-                              </span>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
+                          <td
+                            className="mono"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="ping-btn mono"
+                              title="Клик — проверить пинг (Tier 0)"
+                              disabled={pingingIds.has(p.id)}
+                              onClick={() => handleQuickPing(p.id)}
+                            >
+                              {pingingIds.has(p.id) ? (
+                                <RefreshCw size={12} className="pm-spin muted" />
+                              ) : ping != null ? (
+                                <span
+                                  style={{
+                                    color:
+                                      ping < 120
+                                        ? 'var(--green)'
+                                        : ping < 350
+                                        ? 'var(--text)'
+                                        : 'var(--amber)',
+                                  }}
+                                >
+                                  {ping} ms
+                                </span>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </button>
                           </td>
                         )}
                         {columns.purity && (
