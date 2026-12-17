@@ -642,8 +642,9 @@ table.data-grid tbody tr:focus-within .row-actions {
 .bulk-count {
   font-size: 12px;
   font-weight: 600;
-  padding-right: 6px;
+  padding-right: 8px;
   border-right: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 /* Buttons & Controls */
@@ -1599,4 +1600,188 @@ tr.group-header-row:hover td {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+/* =========================================================
+   Antigravity-inspired Menus, Cascades, Toggles & Split Check
+   ========================================================= */
+.ag-menu {
+  min-width: 236px;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.56);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 85;
+}
+
+.ag-menu-popover {
+  position: absolute;
+  top: 36px;
+  right: 0;
+}
+
+.ag-menu-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.08s;
+}
+
+.ag-menu-item:hover,
+.ag-menu-item.active {
+  background: var(--bg-hover);
+}
+
+.ag-menu-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-sec);
+  font-size: 12px;
+}
+
+.ag-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.ag-menu-header {
+  padding: 4px 10px 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.ag-submenu {
+  position: absolute;
+  top: -5px;
+  right: calc(100% + 6px);
+  min-width: 176px;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.56);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 90;
+}
+
+.ag-toggle {
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--bg-active);
+  border: 1px solid var(--border-strong);
+  position: relative;
+  flex-shrink: 0;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.ag-toggle::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--text-sec);
+  transition: transform 0.14s, background 0.14s;
+}
+
+.ag-toggle.on {
+  background: var(--primary-bg);
+  border-color: var(--primary-bg);
+}
+
+.ag-toggle.on::after {
+  transform: translateX(13px);
+  background: var(--primary-fg);
+}
+
+/* Header row hover button for column settings */
+.thead-cols-btn {
+  opacity: 0;
+  transition: opacity 0.12s, background 0.1s, color 0.1s;
+}
+
+table.data-grid thead:hover .thead-cols-btn,
+.thead-cols-btn:focus-visible,
+.thead-cols-btn.open {
+  opacity: 1;
+}
+
+/* Split Check button inside Bulk Action Dock */
+.split-btn-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.split-btn-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: none;
+}
+
+.split-btn-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 0 6px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.dock-check-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  min-width: 248px;
+}
+
+.ag-tier-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ag-tier-item:hover {
+  background: var(--bg-hover);
+}
+
+.ag-tier-desc {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
 }

@@ -4,8 +4,10 @@ import {
   ArrowLeftRight,
   ArrowUp,
   Ban,
+  Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Columns3,
   Copy,
   Download,
@@ -156,7 +158,10 @@ export function ProxiesView({
     }
     return DEFAULT_COLUMNS;
   });
-  const [colsOpen, setColsOpen] = useState(false);
+  const [colsMenu, setColsMenu] = useState<{ x: number; y: number } | null>(null);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [viewSubmenu, setViewSubmenu] = useState<'group' | 'sort' | 'cols' | null>(null);
+  const [dockCheckOpen, setDockCheckOpen] = useState(false);
 
   const toggleColumn = (key: ColumnKey) => {
     setColumns((prev) => {
@@ -250,17 +255,21 @@ export function ProxiesView({
     });
   }, [liveProgress]);
 
-  // Close context menu on any outside click / scroll
+  // Close popovers/context menus on any outside click
   useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
+    if (!ctxMenu && !colsMenu && !viewMenuOpen && !dockCheckOpen) return;
+    const close = () => {
+      setCtxMenu(null);
+      setColsMenu(null);
+      setViewMenuOpen(false);
+      setViewSubmenu(null);
+      setDockCheckOpen(false);
+    };
     window.addEventListener('click', close);
-    window.addEventListener('scroll', close, true);
     return () => {
       window.removeEventListener('click', close);
-      window.removeEventListener('scroll', close, true);
     };
-  }, [ctxMenu]);
+  }, [ctxMenu, colsMenu, viewMenuOpen, dockCheckOpen]);
 
   const markChecking = (ids: string[]) => {
     if (ids.length === 0) return;
@@ -845,7 +854,11 @@ export function ProxiesView({
       // `Esc` layered dismiss
       if (e.key === 'Escape') {
         if (ctxMenu) setCtxMenu(null);
-        else if (colsOpen) setColsOpen(false);
+        else if (colsMenu) setColsMenu(null);
+        else if (viewMenuOpen) {
+          setViewMenuOpen(false);
+          setViewSubmenu(null);
+        } else if (dockCheckOpen) setDockCheckOpen(false);
         else if (inspectedId) setInspectedId(null);
         else if (selected.size > 0) setSelected(new Set());
         return;
@@ -944,7 +957,9 @@ export function ProxiesView({
     inspectedProxy,
     flatRowIndexMap,
     ctxMenu,
-    colsOpen,
+    colsMenu,
+    viewMenuOpen,
+    dockCheckOpen,
     checkTier,
     checkingIds,
   ]);
@@ -1011,6 +1026,7 @@ export function ProxiesView({
               ref={searchInputRef}
               className="search-input"
               type="search"
+              title="Поиск (Ctrl+F или /)"
               placeholder="Поиск IP, ASN, страны..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -1018,78 +1034,162 @@ export function ProxiesView({
             <span className="search-kbd">/</span>
           </div>
 
-          <select
-            className="select"
-            style={{ height: 30 }}
-            aria-label="Группировка"
-            title="Группировать строки"
-            value={groupBy}
-            onChange={(e) => changeGroupBy(e.target.value as GroupByKey)}
-          >
-            <option value="none">Группы: нет</option>
-            <option value="country">По стране</option>
-            <option value="asn">По ASN</option>
-            <option value="status">По статусу</option>
-            <option value="tag">По тегу</option>
-          </select>
-
-          <select
-            className="select"
-            style={{ height: 30, minWidth: 94 }}
-            aria-label="Уровень проверки"
-            value={checkTier}
-            onChange={(e) => setCheckTier(e.target.value as CheckTier)}
-          >
-            <option value="tier0_liveness">T0 Ping</option>
-            <option value="tier1_intel">T1 Intel</option>
-            <option value="tier2_fraud">T2 Fraud</option>
-            <option value="tier3_domains">T3 Домены</option>
-          </select>
-
-          {checkTier === 'tier3_domains' && (
-            <input
-              className="input"
-              style={{ height: 30, width: 165 }}
-              placeholder="api.example.com"
-              value={probeDomains}
-              onChange={(e) => setProbeDomains(e.target.value)}
-            />
-          )}
-
-          <button
-            type="button"
-            className="btn"
-            onClick={() => runCheckWithTier([], checkTier)}
-            disabled={
-              proxies.length === 0 || (proxies.length > 0 && proxies.every((p) => checkingIds.has(p.id)))
-            }
-            title="Прочекать все прокси"
-          >
-            <RefreshCw size={13} className={checkingIds.size > 0 ? 'pm-spin' : undefined} /> Чек
-          </button>
-
-          <div className="popover-wrap">
+          {/* Antigravity-style View Menu (Group By / Sort By / Columns) */}
+          <div className="popover-wrap" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
               className="btn"
-              onClick={() => setColsOpen((v) => !v)}
-              title="Настройка колонок"
-              aria-expanded={colsOpen}
+              style={
+                groupBy !== 'none' || sortState !== null
+                  ? { borderColor: 'var(--border-strong)', background: 'var(--bg-active)' }
+                  : undefined
+              }
+              onClick={() => {
+                setViewMenuOpen((v) => !v);
+                setViewSubmenu(null);
+                setColsMenu(null);
+                setCtxMenu(null);
+              }}
+              title="Вид: группировка, сортировка, колонки"
+              aria-expanded={viewMenuOpen}
             >
-              <Columns3 size={13} />
+              <SlidersHorizontal size={13} />
             </button>
-            {colsOpen && (
-              <div className="popover-menu">
-                {(Object.keys(COLUMN_LABELS) as ColumnKey[]).map((key) => (
-                  <label key={key} className="popover-check">
-                    <input
-                      type="checkbox"
-                      checked={columns[key]}
-                      onChange={() => toggleColumn(key)}
-                    />
-                    <span>{COLUMN_LABELS[key]}</span>
-                  </label>
-                ))}
+
+            {viewMenuOpen && (
+              <div className="ag-menu ag-menu-popover" role="menu">
+                <div
+                  className={`ag-menu-item ${viewSubmenu === 'group' ? 'active' : ''}`}
+                  onMouseEnter={() => setViewSubmenu('group')}
+                  onClick={() => setViewSubmenu(viewSubmenu === 'group' ? null : 'group')}
+                >
+                  <span>Группировка</span>
+                  <span className="ag-menu-val">
+                    <span>{groupLabel(groupBy)}</span>
+                    <ChevronRight size={13} />
+                  </span>
+                  {viewSubmenu === 'group' && (
+                    <div className="ag-submenu" onClick={(e) => e.stopPropagation()}>
+                      {(
+                        [
+                          ['none', 'Нет'],
+                          ['country', 'Страна'],
+                          ['asn', 'ASN'],
+                          ['status', 'Статус'],
+                          ['tag', 'Тег'],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className="ag-menu-item"
+                          onClick={() => {
+                            changeGroupBy(k);
+                            setViewMenuOpen(false);
+                            setViewSubmenu(null);
+                          }}
+                        >
+                          <span>{lbl}</span>
+                          {groupBy === k && <Check size={13} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className={`ag-menu-item ${viewSubmenu === 'sort' ? 'active' : ''}`}
+                  onMouseEnter={() => setViewSubmenu('sort')}
+                  onClick={() => setViewSubmenu(viewSubmenu === 'sort' ? null : 'sort')}
+                >
+                  <span>Сортировка</span>
+                  <span className="ag-menu-val">
+                    <span>{sortLabel(sortState)}</span>
+                    <ChevronRight size={13} />
+                  </span>
+                  {viewSubmenu === 'sort' && (
+                    <div className="ag-submenu" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="ag-menu-item"
+                        onClick={() => {
+                          setSortState(null);
+                          try {
+                            localStorage.removeItem('pm_sort_v1');
+                          } catch {
+                            // ignore
+                          }
+                          setViewMenuOpen(false);
+                          setViewSubmenu(null);
+                        }}
+                      >
+                        <span>По умолчанию</span>
+                        {sortState === null && <Check size={13} />}
+                      </button>
+                      {(
+                        [
+                          ['latency', 'Пинг (быстрые)'],
+                          ['purity', 'Чистота (чистые)'],
+                          ['geo', 'Страна / ASN'],
+                          ['slots', 'Слоты'],
+                          ['expires', 'Срок'],
+                          ['proxy', 'IP / адрес'],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className="ag-menu-item"
+                          onClick={() => {
+                            toggleSort(k);
+                            setViewMenuOpen(false);
+                            setViewSubmenu(null);
+                          }}
+                        >
+                          <span>{lbl}</span>
+                          {sortState?.key === k &&
+                            (sortState.dir === 'asc' ? (
+                              <ArrowUp size={12} />
+                            ) : (
+                              <ArrowDown size={12} />
+                            ))}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="ag-menu-sep" />
+
+                <div
+                  className={`ag-menu-item ${viewSubmenu === 'cols' ? 'active' : ''}`}
+                  onMouseEnter={() => setViewSubmenu('cols')}
+                  onClick={() => setViewSubmenu(viewSubmenu === 'cols' ? null : 'cols')}
+                >
+                  <span>Колонки</span>
+                  <span className="ag-menu-val">
+                    <span>
+                      {Object.values(columns).filter(Boolean).length}/
+                      {Object.keys(COLUMN_LABELS).length}
+                    </span>
+                    <ChevronRight size={13} />
+                  </span>
+                  {viewSubmenu === 'cols' && (
+                    <div className="ag-submenu" style={{ minWidth: 204 }} onClick={(e) => e.stopPropagation()}>
+                      {(Object.keys(COLUMN_LABELS) as ColumnKey[]).map((key) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className="ag-menu-item"
+                          onClick={() => toggleColumn(key)}
+                        >
+                          <span>{COLUMN_LABELS[key]}</span>
+                          <span className={`ag-toggle ${columns[key] ? 'on' : ''}`} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1137,7 +1237,17 @@ export function ProxiesView({
               </div>
             ) : (
               <table className="data-grid">
-                <thead>
+                <thead
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const x = Math.min(e.clientX, window.innerWidth - 244);
+                    const y = Math.min(e.clientY, window.innerHeight - 290);
+                    setCtxMenu(null);
+                    setViewMenuOpen(false);
+                    setColsMenu({ x: Math.max(8, x), y: Math.max(8, y) });
+                  }}
+                >
                   <tr>
                     <th style={{ width: 34 }}>
                       <input
@@ -1167,7 +1277,29 @@ export function ProxiesView({
                     {columns.expires && (
                       <SortTh label="Срок" sortKey="expires" active={sortState} onSort={toggleSort} />
                     )}
-                    <th style={{ width: 76, textAlign: 'right' }}></th>
+                    <th style={{ width: 76, textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className={`btn-icon thead-cols-btn ${colsMenu ? 'open' : ''}`}
+                        title="Настроить колонки (или ПКМ по шапке таблицы)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (colsMenu) {
+                            setColsMenu(null);
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setCtxMenu(null);
+                          setViewMenuOpen(false);
+                          setColsMenu({
+                            x: Math.max(8, Math.min(rect.right - 224, window.innerWidth - 236)),
+                            y: Math.min(rect.bottom + 6, window.innerHeight - 290),
+                          });
+                        }}
+                      >
+                        <Columns3 size={13} />
+                      </button>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1725,13 +1857,100 @@ export function ProxiesView({
           {selected.size > 0 && (
             <div className="bulk-dock" role="toolbar" aria-label="Массовые действия">
               <span className="bulk-count mono">Выбрано: {selected.size}</span>
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => runCheckWithTier(Array.from(selected), checkTier)}
-              >
-                <RefreshCw size={12} /> Чек ({tierShortLabel(checkTier)})
-              </button>
+
+              {/* Split Check Button with Tier Selector Popover */}
+              <div className="split-btn-group" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  className="btn btn-xs split-btn-main"
+                  onClick={() => {
+                    setDockCheckOpen(false);
+                    runCheckWithTier(Array.from(selected), checkTier);
+                  }}
+                >
+                  <RefreshCw
+                    size={12}
+                    className={
+                      Array.from(selected).some((id) => checkingIds.has(id)) ? 'pm-spin' : undefined
+                    }
+                  />{' '}
+                  Чек ({tierShortLabel(checkTier)})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs split-btn-caret"
+                  title="Выбрать режим проверки"
+                  aria-expanded={dockCheckOpen}
+                  onClick={() => setDockCheckOpen((v) => !v)}
+                >
+                  <ChevronUp size={12} />
+                </button>
+
+                {dockCheckOpen && (
+                  <div className="ag-menu dock-check-menu" role="menu">
+                    <div className="ag-menu-header">Режим проверки ({selected.size})</div>
+                    {(
+                      [
+                        ['tier0_liveness', 'T0 · Быстрый пинг', 'Только L4 CONNECT (~150 ms)'],
+                        ['tier1_intel', 'T1 · Полный Intel', 'Exit IP, гео, ASN и офлайн-чистота'],
+                        ['tier2_fraud', 'T2 · Passive Fraud', 'Глубокий скор ipapi.is без прожига IP'],
+                      ] as const
+                    ).map(([tier, title, desc]) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        className="ag-tier-item"
+                        onClick={() => {
+                          setCheckTier(tier);
+                          setDockCheckOpen(false);
+                          runCheckWithTier(Array.from(selected), tier);
+                        }}
+                      >
+                        <span>
+                          <span style={{ fontWeight: 500 }}>{title}</span>
+                          <span className="ag-tier-desc">{desc}</span>
+                        </span>
+                        {checkTier === tier && <Check size={13} />}
+                      </button>
+                    ))}
+                    <div className="ag-menu-sep" />
+                    <div style={{ padding: '6px 8px 6px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 500 }}>
+                        T3 · Доступность доменов
+                      </span>
+                      <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 5 }}>
+                        <input
+                          className="input mono"
+                          style={{ flex: 1, minWidth: 0, height: 26, fontSize: 11.5 }}
+                          placeholder="api.example.com, ..."
+                          value={probeDomains}
+                          onChange={(e) => setProbeDomains(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && probeDomains.trim()) {
+                              setCheckTier('tier3_domains');
+                              setDockCheckOpen(false);
+                              runCheckWithTier(Array.from(selected), 'tier3_domains');
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          disabled={!probeDomains.trim()}
+                          onClick={() => {
+                            setCheckTier('tier3_domains');
+                            setDockCheckOpen(false);
+                            runCheckWithTier(Array.from(selected), 'tier3_domains');
+                          }}
+                        >
+                          Пуск
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button type="button" className="btn btn-xs" onClick={() => setBulkTagOpen(true)}>
                 <Tag size={12} /> Теги
               </button>
@@ -1772,6 +1991,29 @@ export function ProxiesView({
           />
         )}
       </div>
+
+      {/* Right-Click / Hover Column Visibility Menu (Antigravity toggles) */}
+      {colsMenu && (
+        <div
+          className="ag-menu"
+          style={{ position: 'fixed', left: colsMenu.x, top: colsMenu.y, minWidth: 224 }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="ag-menu-header">Видимые колонки</div>
+          {(Object.keys(COLUMN_LABELS) as ColumnKey[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              className="ag-menu-item"
+              onClick={() => toggleColumn(key)}
+            >
+              <span>{COLUMN_LABELS[key]}</span>
+              <span className={`ag-toggle ${columns[key] ? 'on' : ''}`} />
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Right-Click Context Menu */}
       {ctxMenu && (
@@ -2858,6 +3100,40 @@ function formatIpTypeShort(t: string | null | undefined): string | null {
 function isExpiringSoon(iso: string): boolean {
   const hrs = (new Date(iso).getTime() - Date.now()) / 3600_000;
   return hrs >= 0 && hrs <= 72;
+}
+
+function groupLabel(g: GroupByKey): string {
+  switch (g) {
+    case 'none':
+      return 'Нет';
+    case 'country':
+      return 'Страна';
+    case 'asn':
+      return 'ASN';
+    case 'status':
+      return 'Статус';
+    case 'tag':
+      return 'Тег';
+  }
+}
+
+function sortLabel(s: { key: SortKey; dir: SortDir } | null): string {
+  if (!s) return 'По умолч.';
+  const arrow = s.dir === 'asc' ? '↑' : '↓';
+  switch (s.key) {
+    case 'proxy':
+      return `IP ${arrow}`;
+    case 'geo':
+      return `Гео ${arrow}`;
+    case 'latency':
+      return `Пинг ${arrow}`;
+    case 'purity':
+      return `Чистота ${arrow}`;
+    case 'slots':
+      return `Слоты ${arrow}`;
+    case 'expires':
+      return `Срок ${arrow}`;
+  }
 }
 
 function tierShortLabel(t: CheckTier): string {
