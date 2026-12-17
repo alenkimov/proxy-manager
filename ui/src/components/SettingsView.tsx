@@ -144,26 +144,6 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
         <div className="command-left">
           <span className="page-title">Провайдеры и офлайн-базы</span>
         </div>
-        <div className="command-right">
-          {shardx && (
-            <button
-              type="button"
-              className="btn"
-              disabled={shardxBusy}
-              onClick={handleSyncShardX}
-            >
-              <RefreshCw size={13} className={shardxBusy ? 'pm-spin' : undefined} /> Синхр. ShardX
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={updating}
-            onClick={handleRefreshFeeds}
-          >
-            <Download size={13} /> {updating ? 'Загрузка...' : 'Обновить ipsum + X4BNet'}
-          </button>
-        </div>
       </header>
 
       <div className="scroll-pane">
@@ -521,9 +501,22 @@ export function SettingsView({ summary, providers, onRefresh, onToast }: Props) 
 
         <section className="surface-card">
           <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Офлайн IP-интеллект (RAM / mmap, &lt; 1 µs)</strong>
+            <strong style={{ fontSize: 12.5 }}>Офлайн IP-интеллект (базы чистоты, &lt; 1 µs)</strong>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={updating}
+              onClick={handleRefreshFeeds}
+            >
+              <Download size={11} /> {updating ? 'Загрузка...' : 'Обновить базы'}
+            </button>
           </div>
           <div className="surface-card-body">
+            <p className="muted" style={{ margin: '0 0 10px', fontSize: 12 }}>
+              Локальные чёрные списки IP (<code>ipsum</code>) и подсети датацентров/VPN (
+              <code>X4BNet</code>) — мгновенно считают скор в колонке «Чистота» и определяют тип{' '}
+              <code>DC / ISP</code> без запросов к платным API.
+            </p>
             <div className="kv-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(140px, 1fr))' }}>
               <div className="kv-item">
                 <span className="kv-label">stamparm/ipsum (IP)</span>
