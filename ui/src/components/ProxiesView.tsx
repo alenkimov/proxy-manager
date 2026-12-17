@@ -846,13 +846,9 @@ export function ProxiesView({
         }
       >
         <div className="field">
-          <label>
-            Любые форматы вперемешку: <code>socks5://user:pass@host:port</code>,{' '}
-            <code>host:port:user:pass</code>, <code>host:port@user:pass</code>,{' '}
-            <code>[rotation_url]</code>, <code>#tag</code>, <code>{'{Label}'}</code>
-          </label>
           <textarea
             className="textarea"
+            aria-label="Список прокси"
             autoFocus
             placeholder={
               'socks5://user:pass@185.10.20.30:1080 #fast-eu {DE Sniper 1}\n185.10.20.31:8000:login:secret #fast-eu\n91.20.30.40:9000@u:p [https://mobile.example/rotate?k=1] #mobile-de'
