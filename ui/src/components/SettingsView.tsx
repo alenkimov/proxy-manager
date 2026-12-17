@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Cloud, Copy, Download, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
+import { Cloud, Copy, Download, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { ProviderView, ProxyProtocol, SummaryResponse } from '../types';
 
@@ -246,13 +246,65 @@ curl -x "http://<slot_id>:<slot_token>@${bind}" https://ipwho.is/`;
             {(!shardx || editingKey) && (
               <form
                 onSubmit={handleSaveShardX}
-                style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+                style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >
-                <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                  Подтягивает баланс кошелька, трафик резидентских пулов, реальные сроки и статус
-                  автопродления, а также включает управление <code>del-np</code> и TCP/p0f отпечатком ОС
-                  прямо из инспектора. Ключ шифруется через AES-256-GCM.
-                </p>
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 7,
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div className="row-flex" style={{ justifyContent: 'space-between', gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 500 }}>Где взять API-ключ ShardX</span>
+                    <div className="row-flex" style={{ gap: 6 }}>
+                      <a
+                        href="https://dashboard.shardx.com/en/profile?tab=api-key"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-xs"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        Открыть кабинет (API) <ExternalLink size={11} />
+                      </a>
+                      <a
+                        href="https://docs.shardx.com/api-and-integrations/getting-started"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="muted"
+                        style={{ fontSize: 11.5, textDecoration: 'underline', textUnderlineOffset: 2 }}
+                      >
+                        Документация
+                      </a>
+                    </div>
+                  </div>
+                  <ol
+                    className="sec"
+                    style={{
+                      margin: 0,
+                      paddingLeft: 18,
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    <li>
+                      Перейдите по кнопке выше (или в кабинете ShardX нажмите <code>⋯</code> рядом с
+                      профилем внизу слева → <code>Settings</code> → вкладка <code>API</code>).
+                    </li>
+                    <li>
+                      Нажмите <code>Copy</code> и вставьте ключ ниже — он сохранится локально в
+                      зашифрованном виде (<code>AES-256-GCM</code>).
+                    </li>
+                    <li>
+                      После подключения автоматически подтянутся баланс, активные заказы, реальные
+                      сроки, автопродление, <code>del-np</code> и TCP/p0f отпечатки.
+                    </li>
+                  </ol>
+                </div>
                 <div className="form-grid" style={{ gridTemplateColumns: '1fr 140px auto', alignItems: 'end' }}>
                   <div className="field">
                     <label>
