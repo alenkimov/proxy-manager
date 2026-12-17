@@ -970,3 +970,268 @@ dialog::backdrop {
   color: var(--text-sec);
   text-align: center;
 }
+
+/* =========================================================
+   Virtualized Live Proxy Bulk Editor (Antigravity IDE feel)
+   ========================================================= */
+.pe-root {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.pe-root:focus-within {
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--border-strong));
+}
+
+.pe-frame {
+  display: flex;
+  height: 240px;
+  min-height: 150px;
+  max-height: 440px;
+  position: relative;
+  overflow: hidden;
+}
+
+.pe-gutter {
+  width: 50px;
+  flex-shrink: 0;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+  user-select: none;
+}
+
+.pe-gutter-row {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-right: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pe-gutter-row.pe-row-error {
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--red);
+}
+
+.pe-gutter-row.pe-row-duplicate_batch,
+.pe-gutter-row.pe-row-duplicate_db {
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+  color: var(--amber);
+}
+
+.pe-ln {
+  font-size: 11px;
+  line-height: 22px;
+}
+
+.pe-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.pe-dot-valid {
+  background: var(--green);
+}
+
+.pe-dot-duplicate_batch,
+.pe-dot-duplicate_db {
+  background: var(--amber);
+}
+
+.pe-dot-error {
+  background: var(--red);
+}
+
+.pe-dot-empty,
+.pe-dot-comment {
+  background: transparent;
+}
+
+.pe-editor-pane {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.pe-highlight,
+.pe-textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  outline: none;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 22px;
+  letter-spacing: 0;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+
+.pe-highlight {
+  pointer-events: none;
+  overflow: hidden;
+  background: transparent;
+}
+
+.pe-textarea {
+  padding: 10px 14px;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--text);
+  resize: none;
+  z-index: 2;
+}
+
+.pe-textarea::selection {
+  background: color-mix(in srgb, var(--blue) 28%, transparent);
+  color: transparent;
+}
+
+.pe-code-line {
+  height: 22px;
+  line-height: 22px;
+  display: flex;
+  align-items: center;
+  margin: 0 -14px;
+  padding: 0 14px;
+}
+
+.pe-code-tokens {
+  white-space: pre;
+}
+
+.pe-placeholder-row {
+  opacity: 0.38;
+}
+
+.pe-bg-error {
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+}
+
+.pe-bg-duplicate_batch,
+.pe-bg-duplicate_db {
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+}
+
+.pe-bg-duplicate_batch .pe-code-tokens,
+.pe-bg-duplicate_db .pe-code-tokens {
+  opacity: 0.62;
+}
+
+/* Calm IDE token palette (Antigravity dark + light adaptive) */
+.pe-tok-scheme {
+  color: light-dark(#0284c7, #7dd3fc);
+}
+.pe-tok-punct {
+  color: var(--text-muted);
+}
+.pe-tok-host {
+  color: var(--text);
+  font-weight: 500;
+}
+.pe-tok-port {
+  color: light-dark(#059669, #6ee7b7);
+}
+.pe-tok-user {
+  color: light-dark(#b45309, #fcd34d);
+}
+.pe-tok-pass {
+  color: light-dark(#be123c, #fda4af);
+}
+.pe-tok-rot {
+  color: light-dark(#2563eb, #60a5fa);
+}
+.pe-tok-tag {
+  color: light-dark(#6d28d9, #c4b5fd);
+}
+.pe-tok-label {
+  color: var(--text-sec);
+  font-style: italic;
+}
+.pe-tok-comment {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.pe-tok-plain {
+  color: var(--text-sec);
+}
+.pe-tok-error {
+  color: var(--red);
+  text-decoration: underline wavy color-mix(in srgb, var(--red) 75%, transparent);
+  text-underline-offset: 3px;
+}
+
+.pe-inline-note {
+  margin-left: 16px;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 4px;
+  line-height: 17px;
+  flex-shrink: 0;
+}
+
+.pe-note-error {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+
+.pe-note-duplicate_batch,
+.pe-note-duplicate_db {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
+.pe-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  font-size: 11.5px;
+  min-height: 32px;
+  flex-wrap: wrap;
+}
+
+.pe-counts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.pe-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-sec);
+}
+
+.pe-status-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pe-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  opacity: 0.78;
+}

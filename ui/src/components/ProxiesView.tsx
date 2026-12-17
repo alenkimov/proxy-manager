@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Ban,
-  CheckCircle2,
   Columns3,
   Copy,
   Eye,
@@ -19,7 +18,6 @@ import { api } from '../api';
 import type {
   CheckProgressEvent,
   CheckTier,
-  ImportPreviewItem,
   ProxyKind,
   ProxyProtocol,
   ProxyStatus,
@@ -28,7 +26,9 @@ import type {
   SlotView,
   SwapPreviewItem,
 } from '../types';
+import { parseBulkLinesLive } from '../utils/proxyParser';
 import { ModalDialog } from './ModalDialog';
+import { ProxyBulkEditor } from './ProxyBulkEditor';
 
 interface Props {
   proxies: ProxyView[];
@@ -119,12 +119,13 @@ export function ProxiesView({
   const [importMaxSlots, setImportMaxSlots] = useState(4);
   const [importExpiry, setImportExpiry] = useState('');
   const [importAutoCheck, setImportAutoCheck] = useState(true);
-  const [importPreview, setImportPreview] = useState<{
-    preview: ImportPreviewItem[];
-    errors: { line_number: number; reason: string }[];
-    duplicates: number;
-  } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const deferredImportRaw = useDeferredValue(importRaw);
+  const liveImportParsed = useMemo(
+    () => parseBulkLinesLive(deferredImportRaw, importProto, proxies),
+    [deferredImportRaw, importProto, proxies]
+  );
 
   // Swap All modal & Reveal modal & Bulk Tag modal
   const [swapModal, setSwapModal] = useState<{ proxy: ProxyView; plan: SwapPreviewItem[] } | null>(
@@ -273,33 +274,6 @@ export function ProxiesView({
     onRefresh();
   };
 
-  const handleDryRunImport = async () => {
-    setBusy(true);
-    try {
-      const res = await api.importProxies({
-        raw: importRaw,
-        default_protocol: importProto,
-        default_kind: importKind,
-        default_tags: importTags
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        max_slots: importMaxSlots,
-        expires_at: importExpiry ? new Date(importExpiry).toISOString() : null,
-        dry_run: true,
-      });
-      setImportPreview({
-        preview: res.preview ?? [],
-        errors: res.errors,
-        duplicates: res.duplicates_in_batch,
-      });
-    } catch (e) {
-      onToast(`Ошибка парсинга: ${(e as Error).message}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleCommitImport = async () => {
     setBusy(true);
     try {
@@ -324,7 +298,6 @@ export function ProxiesView({
       );
       setImportOpen(false);
       setImportRaw('');
-      setImportPreview(null);
       onRefresh();
     } catch (e) {
       onToast(`Ошибка импорта: ${(e as Error).message}`);
@@ -819,47 +792,35 @@ export function ProxiesView({
         )}
       </div>
 
-      {/* Bulk Import Modal */}
+      {/* Bulk Import Modal — Live IDE Syntax Highlighting & Instant Validation */}
       <ModalDialog
         open={importOpen}
         title="Импорт прокси пачкой"
         onClose={() => setImportOpen(false)}
         footer={
           <>
-            <button
-              type="button"
-              className="btn"
-              onClick={handleDryRunImport}
-              disabled={busy || !importRaw.trim()}
-            >
-              Предпросмотр
+            <button type="button" className="btn" onClick={() => setImportOpen(false)}>
+              Отмена
             </button>
             <button
               type="button"
               className="btn btn-primary"
               onClick={handleCommitImport}
-              disabled={busy || !importRaw.trim()}
+              disabled={busy || liveImportParsed.validCount === 0}
             >
-              Импортировать
+              {liveImportParsed.validCount > 0
+                ? `Импортировать ${liveImportParsed.validCount}`
+                : 'Импортировать'}
             </button>
           </>
         }
       >
-        <div className="field">
-          <textarea
-            className="textarea"
-            aria-label="Список прокси"
-            autoFocus
-            placeholder={
-              'socks5://user:pass@185.10.20.30:1080 #fast-eu {DE Sniper 1}\n185.10.20.31:8000:login:secret #fast-eu\n91.20.30.40:9000@u:p [https://mobile.example/rotate?k=1] #mobile-de'
-            }
-            value={importRaw}
-            onChange={(e) => {
-              setImportRaw(e.target.value);
-              setImportPreview(null);
-            }}
-          />
-        </div>
+        <ProxyBulkEditor
+          value={importRaw}
+          onChange={setImportRaw}
+          defaultProtocol={importProto}
+          parsed={liveImportParsed}
+        />
         <div className="form-grid">
           <div className="field">
             <label>Протокол по умолчанию</label>
@@ -924,42 +885,6 @@ export function ProxiesView({
           />
           Сразу прочекать после импорта (Tier 1: Exit IP + Geo/ASN + Purity)
         </label>
-
-        {importPreview && (
-          <div className="surface-card">
-            <div className="surface-card-head">
-              <span style={{ fontSize: 12 }}>
-                <CheckCircle2 size={13} style={{ verticalAlign: 'middle' }} /> Распознано:{' '}
-                <strong>{importPreview.preview.length}</strong> · Дублей:{' '}
-                <strong>{importPreview.duplicates}</strong> · Ошибок:{' '}
-                <strong>{importPreview.errors.length}</strong>
-              </span>
-            </div>
-            {importPreview.errors.length > 0 && (
-              <div style={{ padding: '8px 12px', color: 'var(--red)', fontSize: 12 }}>
-                {importPreview.errors.map((e) => `Строка ${e.line_number}: ${e.reason}`).join(' · ')}
-              </div>
-            )}
-            <div style={{ maxHeight: 160, overflow: 'auto' }}>
-              <table className="data-grid">
-                <tbody>
-                  {importPreview.preview.slice(0, 40).map((it) => (
-                    <tr key={it.line_number}>
-                      <td className="mono muted" style={{ width: 42 }}>
-                        #{it.line_number}
-                      </td>
-                      <td className="mono">
-                        {it.protocol}://{it.host}:{it.port}
-                      </td>
-                      <td className="sec">{it.kind}</td>
-                      <td>{it.tags.map((t) => `#${t}`).join(' ')}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
       </ModalDialog>
 
       {/* Bulk Add Tags Modal */}
