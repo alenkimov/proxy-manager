@@ -384,6 +384,10 @@ pub struct AlertView {
     pub slot_id: Option<String>,
     pub domain_key: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_params: Option<serde_json::Value>,
     pub acknowledged: bool,
     pub created_at: DateTime<Utc>,
 }

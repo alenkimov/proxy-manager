@@ -44,21 +44,47 @@ impl Store {
                 .await?
                 .map(|p| format!("{}:{}", p.host, p.port))
                 .unwrap_or_else(|| proxy_id.to_string());
-            let ttl_note = ttl_minutes
-                .map(|m| format!(" на {} мин", m.max(1)))
-                .unwrap_or_default();
-            self.create_alert(
-                "domain_banned",
-                AlertSeverity::Warning,
-                Some(proxy_id),
-                None,
-                Some(&domain),
-                &format!(
-                    "{} поставлен на паузу{} для {} ({}) — остальные сайты работают",
-                    proxy_name, ttl_note, domain, reason
-                ),
-            )
-            .await?;
+            if let Some(mins) = ttl_minutes {
+                let mins = mins.max(1);
+                self.create_alert_i18n(
+                    "domain_banned",
+                    AlertSeverity::Warning,
+                    Some(proxy_id),
+                    None,
+                    Some(&domain),
+                    &format!(
+                        "{} paused for {} min on {} ({}) — other sites unaffected",
+                        proxy_name, mins, domain, reason
+                    ),
+                    "alert.domain_banned_manual_ttl",
+                    serde_json::json!({
+                        "proxy": proxy_name,
+                        "minutes": mins,
+                        "domain": domain,
+                        "reason": reason,
+                    }),
+                )
+                .await?;
+            } else {
+                self.create_alert_i18n(
+                    "domain_banned",
+                    AlertSeverity::Warning,
+                    Some(proxy_id),
+                    None,
+                    Some(&domain),
+                    &format!(
+                        "{} paused on {} ({}) — other sites unaffected",
+                        proxy_name, domain, reason
+                    ),
+                    "alert.domain_banned_manual",
+                    serde_json::json!({
+                        "proxy": proxy_name,
+                        "domain": domain,
+                        "reason": reason,
+                    }),
+                )
+                .await?;
+            }
             self.record_event(
                 "domain_banned",
                 Some(proxy_id),
@@ -337,16 +363,18 @@ impl Store {
                     .get(&proxy_id)
                     .map(String::as_str)
                     .unwrap_or(&proxy_id);
-                self.create_alert(
+                self.create_alert_i18n(
                     "payment_required",
                     AlertSeverity::Critical,
                     Some(&proxy_id),
                     Some(&slot_id),
                     Some(&domain),
                     &format!(
-                        "{} вернул HTTP 402 (закончилась оплата или лимит у провайдера)",
+                        "{} returned HTTP 402 (provider balance or quota exhausted)",
                         pname
                     ),
+                    "alert.payment_required_telemetry",
+                    serde_json::json!({ "proxy": pname }),
                 )
                 .await?;
             }
@@ -361,16 +389,24 @@ impl Store {
                 } else {
                     DEFAULT_BAN_TTL_MINS
                 };
-                self.create_alert(
+                self.create_alert_i18n(
                     "domain_banned",
                     AlertSeverity::Warning,
                     Some(&proxy_id),
                     Some(&slot_id),
                     Some(&domain),
                     &format!(
-                        "{} получил {}× {} от {} — пауза на {} мин только для этого домена (остальные сайты работают)",
+                        "{} received {}x {} from {} — paused for {} min on this domain (other sites unaffected)",
                         pname, streak, code_str, domain, ttl_min
                     ),
+                    "alert.domain_banned_auto",
+                    serde_json::json!({
+                        "proxy": pname,
+                        "streak": streak,
+                        "code": code_str,
+                        "domain": domain,
+                        "minutes": ttl_min,
+                    }),
                 )
                 .await?;
                 self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str)
@@ -392,13 +428,15 @@ impl Store {
         if is_payment_required {
             self.set_proxy_status(proxy_id, ProxyStatus::PaymentRequired)
                 .await?;
-            self.create_alert(
+            self.create_alert_i18n(
                 "payment_required",
                 AlertSeverity::Critical,
                 Some(proxy_id),
                 None,
                 Some(domain_key),
                 &format!("Upstream {} rejected CONNECT with 402 Payment Required", proxy_id),
+                "alert.payment_required_connect",
+                serde_json::json!({ "proxy": proxy_id }),
             )
             .await?;
             return Ok(());
@@ -557,13 +595,16 @@ impl Store {
             if let Some(exp) = p.expires_at {
                 if exp <= now && p.status != ProxyStatus::Expired {
                     self.set_proxy_status(&p.id, ProxyStatus::Expired).await?;
-                    self.create_alert(
+                    let addr = format!("{}:{}", p.host, p.port);
+                    self.create_alert_i18n(
                         "expired",
                         AlertSeverity::Critical,
                         Some(&p.id),
                         None,
                         None,
-                        &format!("Срок действия прокси {}:{} истёк", p.host, p.port),
+                        &format!("Proxy {} has expired", addr),
+                        "alert.proxy_expired",
+                        serde_json::json!({ "proxy": addr }),
                     )
                     .await?;
                     changed = true;
@@ -584,13 +625,16 @@ impl Store {
                     } else {
                         AlertSeverity::Warning
                     };
-                    self.create_alert(
+                    let addr = format!("{}:{}", p.host, p.port);
+                    self.create_alert_i18n(
                         "expiring_soon",
                         sev,
                         Some(&p.id),
                         None,
                         None,
-                        &format!("Прокси {}:{} истекает через ~{} ч", p.host, p.port, hours),
+                        &format!("Proxy {} expires in ~{}h", addr, hours),
+                        "alert.proxy_expiring_soon",
+                        serde_json::json!({ "proxy": addr, "hours": hours }),
                     )
                     .await?;
                 }

@@ -194,6 +194,8 @@ export interface AlertView {
   slot_id: string | null;
   domain_key: string | null;
   message: string;
+  message_code?: string | null;
+  message_params?: Record<string, unknown> | null;
   acknowledged: boolean;
   created_at: string;
 }
@@ -239,6 +241,7 @@ export interface SummaryResponse {
   feeds: FeedsStatus;
   proxy_bind: string;
   ui_url: string;
+  locale?: 'en' | 'ru';
 }
 
 export interface CheckProgressEvent {

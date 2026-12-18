@@ -23,6 +23,17 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import type { Locale, TranslateFn } from '../i18n';
+import { localizeApiError, localizeSwapError } from '../i18n/backend';
+import { useI18n } from '../i18n/context';
+import {
+  formatBytes,
+  formatCountryName,
+  formatDate,
+  formatDateTime,
+  formatExpiry,
+  formatTime,
+} from '../i18n/format';
 import type {
   CheckProgressEvent,
   CheckTier,
@@ -67,15 +78,26 @@ const DEFAULT_COLUMNS: Record<ColumnKey, boolean> = {
   expires: false,
 };
 
-const COLUMN_LABELS: Record<ColumnKey, string> = {
-  geo: 'Гео / ASN',
-  latency: 'Пинг',
-  purity: 'Чистота',
-  slots: 'Слоты (1..N)',
-  tags: 'Теги',
-  domains: 'Домены',
-  expires: 'Срок',
-};
+const COLUMN_KEYS: ColumnKey[] = ['geo', 'latency', 'purity', 'slots', 'tags', 'domains', 'expires'];
+
+function columnLabel(key: ColumnKey, t: TranslateFn): string {
+  switch (key) {
+    case 'geo':
+      return t('proxies.col.geo');
+    case 'latency':
+      return t('proxies.col.latency');
+    case 'purity':
+      return t('proxies.col.purity');
+    case 'slots':
+      return t('proxies.col.slotsFull');
+    case 'tags':
+      return t('proxies.col.tags');
+    case 'domains':
+      return t('proxies.col.domains');
+    case 'expires':
+      return t('proxies.col.expires');
+  }
+}
 
 export function ProxiesView({
   proxies,
@@ -88,6 +110,7 @@ export function ProxiesView({
   onRefresh,
   onToast,
 }: Props) {
+  const { locale, t, tp } = useI18n();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'degraded' | 'dead' | 'banned'>(
     'all'
@@ -294,7 +317,7 @@ export function ProxiesView({
     const targetIds = ids.length > 0 ? ids : proxies.map((p) => p.id);
     const notBusy = targetIds.filter((id) => !checkingIds.has(id));
     if (notBusy.length === 0) {
-      onToast('Проверка уже идёт');
+      onToast(t('proxies.toastCheckInProgress'));
       return;
     }
     markChecking(notBusy);
@@ -308,11 +331,21 @@ export function ProxiesView({
           : [];
       const res = await api.checkProxies(notBusy, tier, domains);
       if (res.total === 0) {
-        onToast('Проверка уже идёт');
+        onToast(t('proxies.toastCheckInProgress'));
       } else if (res.skipped_in_flight > 0) {
-        onToast(`Чек запущен (${res.total}, уже в работе: ${res.skipped_in_flight})`);
+        onToast(
+          t('proxies.toastCheckStartedSkipped', {
+            total: res.total,
+            skipped: res.skipped_in_flight,
+          })
+        );
       } else if (tier !== 'tier0_liveness' || res.total > 1) {
-        onToast(`Чек запущен (${res.total} · ${tierShortLabel(tier)})`);
+        onToast(
+          t('proxies.toastCheckStarted', {
+            total: res.total,
+            tier: tierShortLabel(tier),
+          })
+        );
       }
     } catch (e) {
       setCheckingIds((prev) => {
@@ -320,20 +353,26 @@ export function ProxiesView({
         notBusy.forEach((id) => next.delete(id));
         return next;
       });
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
   const handleRefreshFeedsNow = async () => {
     if (refreshingFeeds) return;
     setRefreshingFeeds(true);
-    onToast('Загрузка офлайн-баз ipsum + X4BNet...');
+    onToast(t('proxies.toastFeedsLoading'));
     try {
       const f = await api.refreshFeeds();
-      onToast(`Базы загружены: ipsum=${f.ipsum_entries}, DC=${f.datacenter_cidrs}, VPN=${f.vpn_cidrs}`);
+      onToast(
+        t('proxies.toastFeedsLoaded', {
+          ipsum: f.ipsum_entries,
+          dc: f.datacenter_cidrs,
+          vpn: f.vpn_cidrs,
+        })
+      );
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка загрузки баз: ${(e as Error).message}`);
+      onToast(t('proxies.toastFeedsError', { message: localizeApiError(e, t) }));
     } finally {
       setRefreshingFeeds(false);
     }
@@ -445,20 +484,21 @@ export function ProxiesView({
       if (groupBy === 'country') {
         const cc = p.intel?.country_code?.toUpperCase() ?? '';
         gKey = cc || '—';
-        title = cc ? `${cc}${p.intel?.country_name ? ` · ${p.intel.country_name}` : ''}` : 'Без гео';
+        const countryName = formatCountryName(cc, p.intel?.country_name, locale);
+        title = cc ? `${cc}${countryName ? ` · ${countryName}` : ''}` : t('proxies.noGeo');
         flagCode = cc || null;
       } else if (groupBy === 'asn') {
         gKey = p.intel?.asn ? `AS${p.intel.asn}` : 'no_asn';
         title = p.intel?.asn
           ? `AS${p.intel.asn}${p.intel.asn_org ? ` · ${p.intel.asn_org}` : ''}`
-          : 'Без ASN';
+          : t('proxies.noAsn');
       } else if (groupBy === 'status') {
         gKey = p.status;
-        title = p.status;
+        title = statusLabel(p.status, t);
       } else {
         const firstTag = p.tags[0];
         gKey = firstTag ?? '__untagged__';
-        title = firstTag ? `#${firstTag}` : 'Без тега';
+        title = firstTag ? `#${firstTag}` : t('proxies.noTag');
       }
       const entry = map.get(gKey) ?? { title, flagCode, items: [] };
       entry.items.push(p);
@@ -467,7 +507,7 @@ export function ProxiesView({
     return Array.from(map.entries())
       .map(([key, v]) => ({ key, ...v }))
       .sort((a, b) => b.items.length - a.items.length || a.title.localeCompare(b.title));
-  }, [filteredAndSorted, groupBy]);
+  }, [filteredAndSorted, groupBy, locale, t]);
 
   // Footer live summary stats
   const footerStats = useMemo(() => {
@@ -596,7 +636,7 @@ export function ProxiesView({
     if (clean.length === 0) return;
     const merged = Array.from(new Set([...proxy.tags, ...clean]));
     await api.patchProxy(proxy.id, { tags: merged });
-    onToast(`Тег добавлен к ${proxy.label}`);
+    onToast(t('proxies.toastTagAdded', { label: proxy.label }));
     onRefresh();
   };
 
@@ -613,7 +653,7 @@ export function ProxiesView({
       return next;
     });
     setConfirmDeleteIds([]);
-    onToast(`Удалено прокси: ${ids.length}`);
+    onToast(tp('proxies.toastDeletedCount', ids.length));
     onRefresh();
   };
 
@@ -636,7 +676,7 @@ export function ProxiesView({
     }
     setBulkTagOpen(false);
     setBulkTagInput('');
-    onToast(`Теги добавлены к ${ids.length} прокси`);
+    onToast(tp('proxies.toastTagsAddedCount', ids.length));
     onRefresh();
   };
 
@@ -649,7 +689,7 @@ export function ProxiesView({
     }
     setBulkMetaOpen(false);
     setBulkMetaSlots('');
-    onToast(`Лимит слотов обновлён (${ids.length})`);
+    onToast(t('proxies.toastSlotLimitUpdated', { count: ids.length }));
     onRefresh();
   };
 
@@ -659,7 +699,7 @@ export function ProxiesView({
       await api.patchProxy(id, { expires_at: null });
     }
     setBulkMetaOpen(false);
-    onToast(`Срок сброшен у ${ids.length} прокси`);
+    onToast(tp('proxies.toastExpiryCleared', ids.length));
     onRefresh();
   };
 
@@ -668,7 +708,7 @@ export function ProxiesView({
       .filter((p) => selected.has(p.id))
       .map((p) => `${p.protocol}://${p.host}:${p.port}`);
     navigator.clipboard.writeText(lines.join('\n'));
-    onToast(`Скопировано ${lines.length} адресов (без секретов)`);
+    onToast(tp('proxies.toastExportedCount', lines.length));
   };
 
   const handleCommitImport = async () => {
@@ -689,15 +729,17 @@ export function ProxiesView({
       });
       const rep = res.report;
       onToast(
-        `Импортировано: ${rep?.imported ?? 0}, обновлено: ${rep?.updated ?? 0}, дублей: ${
-          (rep?.skipped_duplicates ?? 0) + res.duplicates_in_batch
-        }`
+        t('proxies.toastImported', {
+          imported: rep?.imported ?? 0,
+          updated: rep?.updated ?? 0,
+          duplicates: (rep?.skipped_duplicates ?? 0) + res.duplicates_in_batch,
+        })
       );
       setImportOpen(false);
       setImportRaw('');
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка импорта: ${(e as Error).message}`);
+      onToast(t('proxies.toastImportError', { message: localizeApiError(e, t) }));
     } finally {
       setBusy(false);
     }
@@ -708,7 +750,7 @@ export function ProxiesView({
       const res = await api.swapAllOnProxy(proxy.id, true);
       setSwapModal({ proxy, plan: res.plan });
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -717,27 +759,34 @@ export function ProxiesView({
     try {
       const res = await api.swapAllOnProxy(swapModal.proxy.id, false);
       onToast(
-        `Hot-Swap выполнен: перенесено ${res.plan.length} слотов, закрыто туннелей: ${res.cancelled_tunnels}`
+        t('proxies.toastSwapAllDone', {
+          slots: tp('slots.summarySlots', res.plan.length),
+          tunnels: tp('proxies.tunnelsCount', res.cancelled_tunnels),
+        })
       );
       setSwapModal(null);
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
   const handleRotate = async (proxy: ProxyView) => {
-    onToast(`Отправлен запрос смены IP для ${proxy.label}...`);
+    onToast(t('proxies.toastRotateSent', { label: proxy.label }));
     try {
       const res = await api.rotateProxy(proxy.id);
       onToast(
         res.ip_changed
-          ? `IP сменён: ${res.before_ip ?? '?'} → ${res.after_ip ?? '?'} (${res.poll_attempts} опросов)`
-          : `Вебхук OK, но IP не изменился (${res.after_ip ?? '?'})`
+          ? t('proxies.toastRotatedOk', {
+              before: res.before_ip ?? '?',
+              after: res.after_ip ?? '?',
+              polls: tp('proxies.pollsCount', res.poll_attempts),
+            })
+          : t('proxies.toastRotatedUnchanged', { after: res.after_ip ?? '?' })
       );
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка ротации: ${(e as Error).message}`);
+      onToast(t('proxies.toastRotateError', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -746,7 +795,7 @@ export function ProxiesView({
       const sec = await api.revealProxy(proxy.id);
       setRevealModal(sec);
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -806,7 +855,7 @@ export function ProxiesView({
           setSelected(new Set());
         } else {
           setSelected(new Set(filteredAndSorted.map((p) => p.id)));
-          onToast(`Выбрано прокси: ${filteredAndSorted.length}`);
+          onToast(tp('proxies.toastSelectedCount', filteredAndSorted.length));
         }
         return;
       }
@@ -827,8 +876,8 @@ export function ProxiesView({
           navigator.clipboard.writeText(lines.join('\n'));
           onToast(
             targets.length === 1
-              ? `Скопировано ${lines[0]}`
-              : `Скопировано адресов: ${lines.length}`
+              ? t('proxies.toastCopiedAddr', { addr: lines[0] })
+              : tp('proxies.toastCopiedAddrCount', lines.length)
           );
         }
         return;
@@ -962,6 +1011,8 @@ export function ProxiesView({
     dockCheckOpen,
     checkTier,
     checkingIds,
+    t,
+    tp,
   ]);
 
   return (
@@ -969,9 +1020,14 @@ export function ProxiesView({
       {/* Compact Command Header */}
       <header className="command-bar">
         <div className="command-left">
-          <span className="page-title">Прокси</span>
+          <span className="page-title">{t('proxies.title')}</span>
           {activeTag && (
-            <button type="button" className="pill pill-blue" onClick={onClearTag} title="Сбросить тег">
+            <button
+              type="button"
+              className="pill pill-blue"
+              onClick={onClearTag}
+              title={t('proxies.clearTagTitle')}
+            >
               #{activeTag} <X size={11} />
             </button>
           )}
@@ -980,7 +1036,7 @@ export function ProxiesView({
               type="button"
               className="pill pill-blue"
               onClick={() => setCountryFilter(null)}
-              title="Сбросить фильтр страны"
+              title={t('proxies.clearCountryTitle')}
             >
               <CountryFlag code={countryFilter} /> {countryFilter} <X size={11} />
             </button>
@@ -990,19 +1046,19 @@ export function ProxiesView({
               type="button"
               className="pill pill-blue mono"
               onClick={() => setAsnFilter(null)}
-              title="Сбросить фильтр ASN"
+              title={t('proxies.clearAsnTitle')}
             >
               {asnFilter} <X size={11} />
             </button>
           )}
-          <div className="segmented" role="tablist" aria-label="Фильтр статуса">
+          <div className="segmented" role="tablist" aria-label={t('proxies.statusFilterAria')}>
             {(
               [
-                ['all', `Все ${proxies.length}`],
-                ['active', 'Актив'],
-                ['degraded', 'Деград'],
-                ['dead', '402'],
-                ['banned', 'Баны'],
+                ['all', t('proxies.filterAll', { count: proxies.length })],
+                ['active', t('proxies.filterActive')],
+                ['degraded', t('proxies.filterDegraded')],
+                ['dead', t('proxies.filterDead')],
+                ['banned', t('proxies.filterBanned')],
               ] as const
             ).map(([k, lbl]) => (
               <button
@@ -1026,15 +1082,14 @@ export function ProxiesView({
               ref={searchInputRef}
               className="search-input"
               type="search"
-              title="Поиск (Ctrl+F или /)"
-              placeholder="Поиск IP, ASN, страны..."
+              title={t('proxies.searchTitle')}
+              placeholder={t('proxies.searchPlaceholder')}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
             <span className="search-kbd">/</span>
           </div>
 
-          {/* Antigravity-style View Menu (Group By / Sort By / Columns) */}
           <div className="popover-wrap" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
@@ -1050,7 +1105,7 @@ export function ProxiesView({
                 setColsMenu(null);
                 setCtxMenu(null);
               }}
-              title="Вид: группировка, сортировка, колонки"
+              title={t('proxies.viewMenuTitle')}
               aria-expanded={viewMenuOpen}
             >
               <SlidersHorizontal size={13} />
@@ -1063,20 +1118,20 @@ export function ProxiesView({
                   onMouseEnter={() => setViewSubmenu('group')}
                   onClick={() => setViewSubmenu(viewSubmenu === 'group' ? null : 'group')}
                 >
-                  <span>Группировка</span>
+                  <span>{t('proxies.groupBy')}</span>
                   <span className="ag-menu-val">
-                    <span>{groupLabel(groupBy)}</span>
+                    <span>{groupLabel(groupBy, t)}</span>
                     <ChevronRight size={13} />
                   </span>
                   {viewSubmenu === 'group' && (
                     <div className="ag-submenu" onClick={(e) => e.stopPropagation()}>
                       {(
                         [
-                          ['none', 'Нет'],
-                          ['country', 'Страна'],
-                          ['asn', 'ASN'],
-                          ['status', 'Статус'],
-                          ['tag', 'Тег'],
+                          ['none', t('proxies.group.none')],
+                          ['country', t('proxies.group.country')],
+                          ['asn', t('proxies.group.asn')],
+                          ['status', t('proxies.group.status')],
+                          ['tag', t('proxies.group.tag')],
                         ] as const
                       ).map(([k, lbl]) => (
                         <button
@@ -1102,9 +1157,9 @@ export function ProxiesView({
                   onMouseEnter={() => setViewSubmenu('sort')}
                   onClick={() => setViewSubmenu(viewSubmenu === 'sort' ? null : 'sort')}
                 >
-                  <span>Сортировка</span>
+                  <span>{t('proxies.sortBy')}</span>
                   <span className="ag-menu-val">
-                    <span>{sortLabel(sortState)}</span>
+                    <span>{sortLabel(sortState, t)}</span>
                     <ChevronRight size={13} />
                   </span>
                   {viewSubmenu === 'sort' && (
@@ -1123,17 +1178,17 @@ export function ProxiesView({
                           setViewSubmenu(null);
                         }}
                       >
-                        <span>По умолчанию</span>
+                        <span>{t('proxies.sort.default')}</span>
                         {sortState === null && <Check size={13} />}
                       </button>
                       {(
                         [
-                          ['latency', 'Пинг (быстрые)'],
-                          ['purity', 'Чистота (чистые)'],
-                          ['geo', 'Страна / ASN'],
-                          ['slots', 'Слоты'],
-                          ['expires', 'Срок'],
-                          ['proxy', 'IP / адрес'],
+                          ['latency', t('proxies.sort.latency')],
+                          ['purity', t('proxies.sort.purity')],
+                          ['geo', t('proxies.sort.geo')],
+                          ['slots', t('proxies.sort.slots')],
+                          ['expires', t('proxies.sort.expires')],
+                          ['proxy', t('proxies.sort.proxy')],
                         ] as const
                       ).map(([k, lbl]) => (
                         <button
@@ -1166,24 +1221,23 @@ export function ProxiesView({
                   onMouseEnter={() => setViewSubmenu('cols')}
                   onClick={() => setViewSubmenu(viewSubmenu === 'cols' ? null : 'cols')}
                 >
-                  <span>Колонки</span>
+                  <span>{t('proxies.columns')}</span>
                   <span className="ag-menu-val">
                     <span>
-                      {Object.values(columns).filter(Boolean).length}/
-                      {Object.keys(COLUMN_LABELS).length}
+                      {Object.values(columns).filter(Boolean).length}/{COLUMN_KEYS.length}
                     </span>
                     <ChevronRight size={13} />
                   </span>
                   {viewSubmenu === 'cols' && (
                     <div className="ag-submenu" style={{ minWidth: 204 }} onClick={(e) => e.stopPropagation()}>
-                      {(Object.keys(COLUMN_LABELS) as ColumnKey[]).map((key) => (
+                      {COLUMN_KEYS.map((key) => (
                         <button
                           key={key}
                           type="button"
                           className="ag-menu-item"
                           onClick={() => toggleColumn(key)}
                         >
-                          <span>{COLUMN_LABELS[key]}</span>
+                          <span>{columnLabel(key, t)}</span>
                           <span className={`ag-toggle ${columns[key] ? 'on' : ''}`} />
                         </button>
                       ))}
@@ -1195,14 +1249,19 @@ export function ProxiesView({
           </div>
 
           <button type="button" className="btn btn-primary" onClick={() => setImportOpen(true)}>
-            <Plus size={14} /> Импорт
+            <Plus size={14} /> {t('proxies.importBtn')}
           </button>
         </div>
       </header>
 
-      {/* Hairline SSE check progress bar */}
       {checkBanner && checkBanner.total > 0 && (
-        <div className="thin-progress" title={`Чек: ${checkBanner.completed} / ${checkBanner.total}`}>
+        <div
+          className="thin-progress"
+          title={t('proxies.checkProgressTitle', {
+            completed: checkBanner.completed,
+            total: checkBanner.total,
+          })}
+        >
           <div
             className="thin-progress-fill"
             style={{ width: `${(checkBanner.completed / checkBanner.total) * 100}%` }}
@@ -1210,19 +1269,20 @@ export function ProxiesView({
         </div>
       )}
 
-      {/* Split Workspace */}
       <div className="split-body">
         <div className={`table-pane ${isDragSelecting ? 'is-drag-selecting' : ''}`}>
-          <div tabIndex={0} role="region" aria-label="Таблица прокси" className="grid-scroll">
+          <div tabIndex={0} role="region" aria-label={t('proxies.tableAria')} className="grid-scroll">
             {filteredAndSorted.length === 0 ? (
               <div className="empty-state">
                 <div style={{ fontWeight: 500, color: 'var(--text)' }}>
-                  {proxies.length === 0 ? 'Список прокси пуст' : 'По текущему фильтру ничего не найдено'}
+                  {proxies.length === 0
+                    ? t('proxies.emptyTitle')
+                    : t('proxies.emptyFilteredTitle')}
                 </div>
                 <div style={{ fontSize: 12.5, maxWidth: 420 }}>
                   {proxies.length === 0
-                    ? 'Нажми «Импорт» и вставь список прокси в любом формате — редактор подсветит токены, дубли и ошибки на лету.'
-                    : 'Попробуй сбросить фильтр по стране, ASN, тегу или статусу.'}
+                    ? t('proxies.emptyDesc')
+                    : t('proxies.emptyFilteredDesc')}
                 </div>
                 {proxies.length === 0 && (
                   <button
@@ -1231,7 +1291,7 @@ export function ProxiesView({
                     style={{ marginTop: 4 }}
                     onClick={() => setImportOpen(true)}
                   >
-                    <Plus size={14} /> Импортировать прокси
+                    <Plus size={14} /> {t('proxies.importEmptyBtn')}
                   </button>
                 )}
               </div>
@@ -1252,36 +1312,36 @@ export function ProxiesView({
                     <th style={{ width: 34 }}>
                       <input
                         type="checkbox"
-                        aria-label="Выбрать все"
+                        aria-label={t('proxies.selectAllAria')}
                         checked={
                           filteredAndSorted.length > 0 && selected.size === filteredAndSorted.length
                         }
                         onChange={toggleAllVisible}
                       />
                     </th>
-                    <SortTh label="Прокси" sortKey="proxy" active={sortState} onSort={toggleSort} />
+                    <SortTh label={t('proxies.col.proxy')} sortKey="proxy" active={sortState} onSort={toggleSort} />
                     {columns.geo && (
-                      <SortTh label="Гео / ASN" sortKey="geo" active={sortState} onSort={toggleSort} />
+                      <SortTh label={t('proxies.col.geo')} sortKey="geo" active={sortState} onSort={toggleSort} />
                     )}
                     {columns.latency && (
-                      <SortTh label="Пинг" sortKey="latency" active={sortState} onSort={toggleSort} />
+                      <SortTh label={t('proxies.col.latency')} sortKey="latency" active={sortState} onSort={toggleSort} />
                     )}
                     {columns.purity && (
-                      <SortTh label="Чистота" sortKey="purity" active={sortState} onSort={toggleSort} />
+                      <SortTh label={t('proxies.col.purity')} sortKey="purity" active={sortState} onSort={toggleSort} />
                     )}
                     {columns.slots && (
-                      <SortTh label="Слоты" sortKey="slots" active={sortState} onSort={toggleSort} />
+                      <SortTh label={t('proxies.col.slots')} sortKey="slots" active={sortState} onSort={toggleSort} />
                     )}
-                    {columns.tags && <th>Теги</th>}
-                    {columns.domains && <th>Домены</th>}
+                    {columns.tags && <th>{t('proxies.col.tags')}</th>}
+                    {columns.domains && <th>{t('proxies.col.domains')}</th>}
                     {columns.expires && (
-                      <SortTh label="Срок" sortKey="expires" active={sortState} onSort={toggleSort} />
+                      <SortTh label={t('proxies.col.expires')} sortKey="expires" active={sortState} onSort={toggleSort} />
                     )}
                     <th style={{ width: 76, textAlign: 'right' }}>
                       <button
                         type="button"
                         className={`btn-icon thead-cols-btn ${colsMenu ? 'open' : ''}`}
-                        title="Настроить колонки (или ПКМ по шапке таблицы)"
+                        title={t('proxies.columnsTitle')}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (colsMenu) {
@@ -1332,7 +1392,7 @@ export function ProxiesView({
                               <input
                                 type="checkbox"
                                 checked={allGroupSelected}
-                                aria-label={`Выбрать группу ${group.title}`}
+                                aria-label={t('proxies.selectGroupAria', { title: group.title })}
                                 onChange={() => {}}
                               />
                             </td>
@@ -1344,7 +1404,7 @@ export function ProxiesView({
                                 <span className="pill mono">{group.items.length}</span>
                                 {groupAvgPing != null && (
                                   <span className="muted mono" style={{ fontSize: 11 }}>
-                                    avg {groupAvgPing} ms
+                                    {t('proxies.avgPing', { ms: groupAvgPing })}
                                   </span>
                                 )}
                               </div>
@@ -1397,17 +1457,16 @@ export function ProxiesView({
                                 >
                                   <input
                                     type="checkbox"
-                                    aria-label={`Выбрать ${p.label}`}
+                                    aria-label={t('proxies.selectProxyAria', { label: p.label })}
                                     checked={isSelected}
                                     readOnly
                                     style={{ pointerEvents: 'none' }}
                                   />
                                 </td>
 
-                                {/* Proxy cell — Service icon -> Protocol -> IP:port (clean vertical alignment) */}
                                 <td>
                                   <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 8 }}>
-                                    <StatusDot status={effStatus} />
+                                    <StatusDot status={effStatus} t={t} />
                                     <div style={{ minWidth: 0 }}>
                                       <div className="proxy-primary-line">
                                         {hasAnyProviderProxy && (
@@ -1462,7 +1521,7 @@ export function ProxiesView({
                                           <span
                                             className="pill pill-red"
                                             style={{ fontSize: 10 }}
-                                            title="ShardX: помечен не продлевать (del-np)"
+                                            title={t('proxies.delNpTitle')}
                                           >
                                             del-np
                                           </span>
@@ -1471,7 +1530,7 @@ export function ProxiesView({
                                           <span
                                             className="pill mono"
                                             style={{ fontSize: 10 }}
-                                            title={`TCP / p0f отпечаток ОС: ${p.provider_meta.p0f_signature}`}
+                                            title={t('proxies.p0fTitle', { sig: p.provider_meta.p0f_signature })}
                                           >
                                             {p.provider_meta.p0f_signature}
                                           </span>
@@ -1498,7 +1557,10 @@ export function ProxiesView({
                                         <button
                                           type="button"
                                           className="inline-filter-btn"
-                                          title={`Фильтр по стране ${cc}`}
+                                          title={t('proxies.filterByCountryTitle', {
+                                            country:
+                                              formatCountryName(cc, p.intel?.country_name, locale) ?? cc,
+                                          })}
                                           onClick={() =>
                                             setCountryFilter(
                                               countryFilter === cc.toUpperCase() ? null : cc.toUpperCase()
@@ -1517,7 +1579,11 @@ export function ProxiesView({
                                         <span className="muted">—</span>
                                       )}
                                       {exitDiffers && (
-                                        <span className="mono muted" style={{ fontSize: 11 }} title="Внешний Exit IP отличается от адреса шлюза">
+                                        <span
+                                          className="mono muted"
+                                          style={{ fontSize: 11 }}
+                                          title={t('proxies.exitDiffersTitle')}
+                                        >
                                           → {exitIp}
                                         </span>
                                       )}
@@ -1526,7 +1592,9 @@ export function ProxiesView({
                                       <button
                                         type="button"
                                         className="inline-filter-btn muted asn-line"
-                                        title={`Фильтр по ${p.intel.asn ? `AS${p.intel.asn}` : p.intel.asn_org}`}
+                                        title={t('proxies.filterByAsnTitle', {
+                                          asn: p.intel.asn ? `AS${p.intel.asn}` : p.intel.asn_org,
+                                        })}
                                         onClick={() => {
                                           if (p.intel?.asn) {
                                             const k = `AS${p.intel.asn}`;
@@ -1552,7 +1620,7 @@ export function ProxiesView({
                                     <button
                                       type="button"
                                       className="ping-btn mono"
-                                      title={formatPingTooltip(p, live)}
+                                      title={formatPingTooltip(p, live, locale, t)}
                                       disabled={checkingIds.has(p.id)}
                                       onClick={() => runCheckWithTier([p.id], 'tier0_liveness')}
                                     >
@@ -1560,7 +1628,9 @@ export function ProxiesView({
                                         <RefreshCw size={12} className="pm-spin muted" />
                                       ) : ping != null ? (
                                         <span className="ping-wrap">
-                                          <span style={{ color: pingColor(ping) }}>{ping} ms</span>
+                                          <span style={{ color: pingColor(ping) }}>
+                                            {ping} {t('unit.ms')}
+                                          </span>
                                           <span className="ping-bar">
                                             <span
                                               className="ping-bar-fill"
@@ -1594,10 +1664,10 @@ export function ProxiesView({
                                           type="button"
                                           className="pill mono"
                                           style={{ cursor: 'pointer' }}
-                                          title="Офлайн-базы чистоты ещё не скачаны. Клик — загрузить ipsum + X4BNet"
+                                          title={t('proxies.purityUnverifiedTitle')}
                                           disabled={refreshingFeeds}
                                         >
-                                          {refreshingFeeds ? '...' : 'n/a'}
+                                          {refreshingFeeds ? '...' : t('common.na')}
                                         </button>
                                       ) : fraud != null ? (
                                         <span
@@ -1610,8 +1680,10 @@ export function ProxiesView({
                                           }`}
                                           title={
                                             p.intel?.blocklist_hits.length
-                                              ? `Совпадения: ${p.intel.blocklist_hits.join(', ')}`
-                                              : 'Чисто по локальным базам'
+                                              ? t('proxies.purityMatchesTitle', {
+                                                  hits: p.intel.blocklist_hits.join(', '),
+                                                })
+                                              : t('proxies.purityCleanTitle')
                                           }
                                         >
                                           {fraud}
@@ -1647,7 +1719,7 @@ export function ProxiesView({
                                     title={
                                       bound.length > 0
                                         ? bound.map((s) => `${s.project_slug}: ${s.label}`).join('\n')
-                                        : 'Свободен'
+                                        : t('common.free')
                                     }
                                   >
                                     <div className="slot-cell">
@@ -1676,7 +1748,6 @@ export function ProxiesView({
                                   </td>
                                 )}
 
-                                {/* Tags with inline +тег on hover */}
                                 {columns.tags && (
                                   <td
                                     onClick={(e) => {
@@ -1687,7 +1758,7 @@ export function ProxiesView({
                                       <input
                                         className="inline-tag-input mono"
                                         autoFocus
-                                        placeholder="tag..."
+                                        placeholder={t('proxies.tagPlaceholder')}
                                         value={inlineTagVal}
                                         onChange={(e) => setInlineTagVal(e.target.value)}
                                         onBlur={() => commitInlineTag(p)}
@@ -1701,9 +1772,9 @@ export function ProxiesView({
                                       />
                                     ) : (
                                       <div className="row-flex" style={{ gap: 4 }}>
-                                        {p.tags.slice(0, 3).map((t) => (
-                                          <span key={t} className="pill">
-                                            #{t}
+                                        {p.tags.slice(0, 3).map((tag) => (
+                                          <span key={tag} className="pill">
+                                            #{tag}
                                           </span>
                                         ))}
                                         {p.tags.length > 3 && (
@@ -1714,13 +1785,13 @@ export function ProxiesView({
                                         <button
                                           type="button"
                                           className="hover-add-btn"
-                                          title="Добавить тег"
+                                          title={t('proxies.addTagTitle')}
                                           onClick={() => {
                                             setInlineTagProxyId(p.id);
                                             setInlineTagVal('');
                                           }}
                                         >
-                                          + тег
+                                          {t('proxies.addTagBtn')}
                                         </button>
                                       </div>
                                     )}
@@ -1731,7 +1802,9 @@ export function ProxiesView({
                                   <td>
                                     {badDomains.length === 0 ? (
                                       <span className="muted" style={{ fontSize: 11.5 }}>
-                                        {p.domain_health.length > 0 ? `${p.domain_health.length} ok` : '—'}
+                                        {p.domain_health.length > 0
+                                          ? t('proxies.domainsOk', { count: p.domain_health.length })
+                                          : '—'}
                                       </span>
                                     ) : (
                                       <div className="row-flex" style={{ gap: 4 }}>
@@ -1741,7 +1814,7 @@ export function ProxiesView({
                                             className={`pill ${
                                               d.state === 'banned' ? 'pill-red' : 'pill-amber'
                                             }`}
-                                            title={formatDomainPillTooltip(d)}
+                                            title={formatDomainPillTooltip(d, locale, t)}
                                           >
                                             {d.domain_key}
                                           </span>
@@ -1752,7 +1825,7 @@ export function ProxiesView({
                                             style={{ fontSize: 10.5 }}
                                             title={badDomains
                                               .slice(2)
-                                              .map((d) => formatDomainPillTooltip(d))
+                                              .map((d) => formatDomainPillTooltip(d, locale, t))
                                               .join('\n')}
                                           >
                                             +{badDomains.length - 2}
@@ -1777,13 +1850,17 @@ export function ProxiesView({
                                                 ? 'var(--amber)'
                                                 : undefined,
                                           }}
-                                          title={new Date(p.expires_at).toLocaleString()}
+                                          title={formatDateTime(p.expires_at, locale)}
                                         >
-                                          {formatExpiry(p.expires_at)}
+                                          {formatExpiry(p.expires_at, t)}
                                         </span>
                                         {p.provider_meta?.auto_renewal && !p.provider_meta?.del_np && (
-                                          <span className="muted" style={{ fontSize: 10 }} title="Автопродление включено">
-                                            auto
+                                          <span
+                                            className="muted"
+                                            style={{ fontSize: 10 }}
+                                            title={t('proxies.autoRenewTitle')}
+                                          >
+                                            {t('proxies.autoShort')}
                                           </span>
                                         )}
                                       </div>
@@ -1803,7 +1880,11 @@ export function ProxiesView({
                                     <button
                                       type="button"
                                       className="btn-icon"
-                                      title={checkingIds.has(p.id) ? 'Проверяется...' : 'Проверить'}
+                                      title={
+                                        checkingIds.has(p.id)
+                                          ? t('proxies.checkingTitle')
+                                          : t('proxies.checkTitle')
+                                      }
                                       disabled={checkingIds.has(p.id)}
                                       onClick={() => runCheckWithTier([p.id], checkTier)}
                                     >
@@ -1815,7 +1896,7 @@ export function ProxiesView({
                                     <button
                                       type="button"
                                       className="btn-icon"
-                                      title="1-Click Hot-Swap слотов"
+                                      title={t('proxies.hotSwapTitle')}
                                       onClick={() => openSwapAllPreview(p)}
                                     >
                                       <ArrowLeftRight size={13} />
@@ -1833,18 +1914,18 @@ export function ProxiesView({
             )}
           </div>
 
-          {/* Antigravity / VS Code 26px Bottom Table Status Bar */}
           <footer className="table-footer mono">
             <span>
-              Показано <strong>{filteredAndSorted.length}</strong> из {proxies.length}
+              {t('proxies.footerShown', {
+                shown: filteredAndSorted.length,
+                total: proxies.length,
+              })}
             </span>
             {footerStats.avgPing != null && (
-              <span>
-                avg <strong>{footerStats.avgPing} ms</strong>
-              </span>
+              <span>{t('proxies.avgPing', { ms: footerStats.avgPing })}</span>
             )}
-            <span>{footerStats.countries} стран</span>
-            <span>{footerStats.asns} ASN</span>
+            <span>{tp('proxies.footerCountries', footerStats.countries)}</span>
+            <span>{t('proxies.footerAsns', { count: footerStats.asns })}</span>
             {!feedsLoaded && (
               <button
                 type="button"
@@ -1852,7 +1933,9 @@ export function ProxiesView({
                 onClick={handleRefreshFeedsNow}
                 disabled={refreshingFeeds}
               >
-                {refreshingFeeds ? 'Загрузка баз...' : 'Скачать офлайн-базы чистоты'}
+                {refreshingFeeds
+                  ? t('proxies.footerDownloadingFeeds')
+                  : t('proxies.footerDownloadFeeds')}
               </button>
             )}
             <button
@@ -1860,18 +1943,18 @@ export function ProxiesView({
               className="footer-link-btn"
               style={{ marginLeft: feedsLoaded ? 'auto' : 12, color: 'var(--text-muted)' }}
               onClick={() => setShortcutsOpen(true)}
-              title="Показать все горячие клавиши (?)"
+              title={t('proxies.footerShortcutsTitle')}
             >
-              Клавиши (?)
+              {t('proxies.footerShortcuts')}
             </button>
           </footer>
 
-          {/* Floating Bulk Action Dock — scoped strictly to table-pane */}
           {selected.size > 0 && (
-            <div className="bulk-dock" role="toolbar" aria-label="Массовые действия">
-              <span className="bulk-count mono">Выбрано: {selected.size}</span>
+            <div className="bulk-dock" role="toolbar" aria-label={t('proxies.bulkToolbarAria')}>
+              <span className="bulk-count mono">
+                {t('proxies.bulkSelected', { count: selected.size })}
+              </span>
 
-              {/* Split Check Button with Tier Selector Popover */}
               <div className="split-btn-group" onClick={(e) => e.stopPropagation()}>
                 <button
                   type="button"
@@ -1887,12 +1970,12 @@ export function ProxiesView({
                       Array.from(selected).some((id) => checkingIds.has(id)) ? 'pm-spin' : undefined
                     }
                   />{' '}
-                  Чек ({tierShortLabel(checkTier)})
+                  {t('proxies.bulkCheckBtn', { tier: tierShortLabel(checkTier) })}
                 </button>
                 <button
                   type="button"
                   className="btn btn-xs split-btn-caret"
-                  title="Выбрать режим проверки"
+                  title={t('proxies.bulkChooseTierTitle')}
                   aria-expanded={dockCheckOpen}
                   onClick={() => setDockCheckOpen((v) => !v)}
                 >
@@ -1901,12 +1984,14 @@ export function ProxiesView({
 
                 {dockCheckOpen && (
                   <div className="ag-menu dock-check-menu" role="menu">
-                    <div className="ag-menu-header">Режим проверки ({selected.size})</div>
+                    <div className="ag-menu-header">
+                      {t('proxies.bulkCheckModeHeader', { count: selected.size })}
+                    </div>
                     {(
                       [
-                        ['tier0_liveness', 'T0 · Быстрый пинг', 'Только L4 CONNECT (~150 ms)'],
-                        ['tier1_intel', 'T1 · Полный Intel', 'Exit IP, гео, ASN и офлайн-чистота'],
-                        ['tier2_fraud', 'T2 · Passive Fraud', 'Глубокий скор ipapi.is без прожига IP'],
+                        ['tier0_liveness', t('proxies.tier0Title'), t('proxies.tier0Desc')],
+                        ['tier1_intel', t('proxies.tier1Title'), t('proxies.tier1Desc')],
+                        ['tier2_fraud', t('proxies.tier2Title'), t('proxies.tier2Desc')],
                       ] as const
                     ).map(([tier, title, desc]) => (
                       <button
@@ -1929,13 +2014,13 @@ export function ProxiesView({
                     <div className="ag-menu-sep" />
                     <div style={{ padding: '6px 8px 6px', display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <span style={{ fontSize: 11.5, fontWeight: 500 }}>
-                        T3 · Доступность доменов
+                        {t('proxies.tier3Title')}
                       </span>
                       <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 5 }}>
                         <input
                           className="input mono"
                           style={{ flex: 1, minWidth: 0, height: 26, fontSize: 11.5 }}
-                          placeholder="api.example.com, ..."
+                          placeholder={t('proxies.tier3Placeholder')}
                           value={probeDomains}
                           onChange={(e) => setProbeDomains(e.target.value)}
                           onKeyDown={(e) => {
@@ -1956,7 +2041,7 @@ export function ProxiesView({
                             runCheckWithTier(Array.from(selected), 'tier3_domains');
                           }}
                         >
-                          Пуск
+                          {t('proxies.runBtn')}
                         </button>
                       </div>
                     </div>
@@ -1965,21 +2050,21 @@ export function ProxiesView({
               </div>
 
               <button type="button" className="btn btn-xs" onClick={() => setBulkTagOpen(true)}>
-                <Tag size={12} /> Теги
+                <Tag size={12} /> {t('proxies.bulkTagsBtn')}
               </button>
               <button type="button" className="btn btn-xs" onClick={() => setBulkMetaOpen(true)}>
-                <SlidersHorizontal size={12} /> Лимит слотов
+                <SlidersHorizontal size={12} /> {t('proxies.bulkSlotLimitBtn')}
               </button>
               <button type="button" className="btn btn-xs" onClick={handleBulkExport}>
-                <Download size={12} /> Экспорт
+                <Download size={12} /> {t('proxies.bulkExportBtn')}
               </button>
               <button type="button" className="btn btn-xs btn-danger" onClick={handleBulkDelete}>
-                <Trash2 size={12} /> Удалить
+                <Trash2 size={12} /> {t('proxies.bulkDeleteBtn')}
               </button>
               <button
                 type="button"
                 className="btn-icon"
-                title="Снять выделение (Esc)"
+                title={t('proxies.clearSelectionTitle')}
                 onClick={() => setSelected(new Set())}
               >
                 <X size={13} />
@@ -2005,7 +2090,6 @@ export function ProxiesView({
         )}
       </div>
 
-      {/* Right-Click / Hover Column Visibility Menu (Antigravity toggles) */}
       {colsMenu && (
         <div
           className="ag-menu"
@@ -2013,22 +2097,21 @@ export function ProxiesView({
           role="menu"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="ag-menu-header">Видимые колонки</div>
-          {(Object.keys(COLUMN_LABELS) as ColumnKey[]).map((key) => (
+          <div className="ag-menu-header">{t('proxies.visibleColumns')}</div>
+          {COLUMN_KEYS.map((key) => (
             <button
               key={key}
               type="button"
               className="ag-menu-item"
               onClick={() => toggleColumn(key)}
             >
-              <span>{COLUMN_LABELS[key]}</span>
+              <span>{columnLabel(key, t)}</span>
               <span className={`ag-toggle ${columns[key] ? 'on' : ''}`} />
             </button>
           ))}
         </div>
       )}
 
-      {/* Right-Click Context Menu */}
       {ctxMenu && (
         <div
           className="ctx-menu"
@@ -2045,7 +2128,7 @@ export function ProxiesView({
               runCheckWithTier([p.id], 'tier0_liveness');
             }}
           >
-            <RefreshCw size={13} /> Быстрый пинг (T0)
+            <RefreshCw size={13} /> {t('proxies.ctxQuickPing')}
           </button>
           <button
             type="button"
@@ -2056,7 +2139,7 @@ export function ProxiesView({
               runCheckWithTier([p.id], 'tier1_intel');
             }}
           >
-            <RefreshCw size={13} /> Полный чек (T1 Intel)
+            <RefreshCw size={13} /> {t('proxies.ctxFullCheck')}
           </button>
           <button
             type="button"
@@ -2067,7 +2150,7 @@ export function ProxiesView({
               runCheckWithTier([p.id], 'tier2_fraud');
             }}
           >
-            <ShieldAlert size={13} /> Passive Fraud (T2)
+            <ShieldAlert size={13} /> {t('proxies.ctxPassiveFraud')}
           </button>
           <div className="ctx-sep" />
           <button
@@ -2077,10 +2160,10 @@ export function ProxiesView({
               const p = ctxMenu.proxy;
               setCtxMenu(null);
               navigator.clipboard.writeText(`${p.host}:${p.port}`);
-              onToast(`Скопировано ${p.host}:${p.port}`);
+              onToast(t('proxies.toastCopiedAddr', { addr: `${p.host}:${p.port}` }));
             }}
           >
-            <Copy size={13} /> Копировать host:port
+            <Copy size={13} /> {t('proxies.ctxCopyHostPort')}
           </button>
           <button
             type="button"
@@ -2092,7 +2175,7 @@ export function ProxiesView({
               setInlineTagVal('');
             }}
           >
-            <Tag size={13} /> Добавить тег
+            <Tag size={13} /> {t('proxies.ctxAddTag')}
           </button>
           <button
             type="button"
@@ -2103,7 +2186,7 @@ export function ProxiesView({
               openSwapAllPreview(p);
             }}
           >
-            <ArrowLeftRight size={13} /> Hot-Swap слотов
+            <ArrowLeftRight size={13} /> {t('proxies.ctxHotSwap')}
           </button>
           {ctxMenu.proxy.has_rotation_url && (
             <button
@@ -2115,7 +2198,7 @@ export function ProxiesView({
                 handleRotate(p);
               }}
             >
-              <RotateCw size={13} /> Сменить IP (Mobile)
+              <RotateCw size={13} /> {t('proxies.ctxRotateMobile')}
             </button>
           )}
           <button
@@ -2127,7 +2210,7 @@ export function ProxiesView({
               handleReveal(p);
             }}
           >
-            <Eye size={13} /> Показать секрет
+            <Eye size={13} /> {t('proxies.ctxRevealSecret')}
           </button>
           <div className="ctx-sep" />
           <button
@@ -2138,24 +2221,23 @@ export function ProxiesView({
               setCtxMenu(null);
               await api.deleteProxy(p.id);
               if (inspectedId === p.id) setInspectedId(null);
-              onToast(`Удалён ${p.label}`);
+              onToast(t('proxies.toastDeletedOne', { label: p.label }));
               onRefresh();
             }}
           >
-            <Trash2 size={13} /> Удалить прокси
+            <Trash2 size={13} /> {t('proxies.ctxDeleteProxy')}
           </button>
         </div>
       )}
 
-      {/* Bulk Import Modal — Live IDE Syntax Highlighting */}
       <ModalDialog
         open={importOpen}
-        title="Импорт прокси пачкой"
+        title={t('proxies.importModalTitle')}
         onClose={() => setImportOpen(false)}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setImportOpen(false)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -2164,8 +2246,8 @@ export function ProxiesView({
               disabled={busy || liveImportParsed.validCount === 0}
             >
               {liveImportParsed.validCount > 0
-                ? `Импортировать ${liveImportParsed.validCount}`
-                : 'Импортировать'}
+                ? t('proxies.importSubmitCount', { count: liveImportParsed.validCount })
+                : t('proxies.importSubmit')}
             </button>
           </>
         }
@@ -2178,7 +2260,7 @@ export function ProxiesView({
         />
         <div className="form-grid">
           <div className="field">
-            <label>Протокол по умолчанию</label>
+            <label>{t('proxies.defaultProtocol')}</label>
             <select
               className="select"
               value={importProto}
@@ -2190,20 +2272,20 @@ export function ProxiesView({
             </select>
           </div>
           <div className="field">
-            <label>Тип прокси</label>
+            <label>{t('proxies.proxyType')}</label>
             <select
               className="select"
               value={importKind}
               onChange={(e) => setImportKind(e.target.value as ProxyKind)}
             >
-              <option value="static_dc">Static DC (IPv4)</option>
-              <option value="static_isp">Static ISP (IPv4)</option>
-              <option value="residential">Residential</option>
-              <option value="mobile">Mobile</option>
+              <option value="static_dc">{t('kind.static_dc')}</option>
+              <option value="static_isp">{t('kind.static_isp')}</option>
+              <option value="residential">{t('kind.residential')}</option>
+              <option value="mobile">{t('kind.mobile')}</option>
             </select>
           </div>
           <div className="field">
-            <label>Теги</label>
+            <label>{t('proxies.tagsField')}</label>
             <input
               className="input"
               placeholder="fast-eu, pool-a"
@@ -2212,7 +2294,7 @@ export function ProxiesView({
             />
           </div>
           <div className="field">
-            <label>Лимит слотов (1..N)</label>
+            <label>{t('proxies.slotLimitField')}</label>
             <input
               className="input"
               type="number"
@@ -2229,28 +2311,27 @@ export function ProxiesView({
             checked={importAutoCheck}
             onChange={(e) => setImportAutoCheck(e.target.checked)}
           />
-          Сразу прочекать после импорта (Tier 1: Exit IP + Geo/ASN + Purity)
+          {t('proxies.autoCheckAfterImport')}
         </label>
       </ModalDialog>
 
-      {/* Bulk Add Tags Modal */}
       <ModalDialog
         open={bulkTagOpen}
-        title={`Добавить теги к ${selected.size} прокси`}
+        title={tp('proxies.bulkTagTitle', selected.size)}
         onClose={() => setBulkTagOpen(false)}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setBulkTagOpen(false)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button type="button" className="btn btn-primary" onClick={handleBulkAddTag}>
-              Применить
+              {t('common.apply')}
             </button>
           </>
         }
       >
         <div className="field">
-          <label>Теги через запятую или пробел</label>
+          <label>{t('proxies.bulkTagLabel')}</label>
           <input
             className="input"
             autoFocus
@@ -2261,19 +2342,18 @@ export function ProxiesView({
         </div>
       </ModalDialog>
 
-      {/* Bulk Max Slots / Clear Expiry Modal */}
       <ModalDialog
         open={bulkMetaOpen}
-        title={`Лимит слотов для ${selected.size} прокси`}
+        title={tp('proxies.bulkMetaTitle', selected.size)}
         onClose={() => setBulkMetaOpen(false)}
         footer={
           <>
             <button type="button" className="btn" onClick={handleBulkClearExpiry}>
-              Сбросить срок
+              {t('proxies.clearExpiryBtn')}
             </button>
             <div style={{ flex: 1 }} />
             <button type="button" className="btn" onClick={() => setBulkMetaOpen(false)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -2281,35 +2361,34 @@ export function ProxiesView({
               disabled={!bulkMetaSlots.trim()}
               onClick={handleBulkMetaApply}
             >
-              Применить
+              {t('common.apply')}
             </button>
           </>
         }
       >
         <div className="field">
-          <label>Максимум слотов на один прокси (1..N)</label>
+          <label>{t('proxies.bulkMetaLabel')}</label>
           <input
             className="input mono"
             type="number"
             min={1}
             max={100}
             autoFocus
-            placeholder="например, 4"
+            placeholder={t('proxies.bulkMetaPlaceholder')}
             value={bulkMetaSlots}
             onChange={(e) => setBulkMetaSlots(e.target.value)}
           />
         </div>
       </ModalDialog>
 
-      {/* 1-Click Hot-Swap Preview Modal */}
       <ModalDialog
         open={Boolean(swapModal)}
-        title={`Hot-Swap всех слотов с ${swapModal?.proxy.label ?? ''}`}
+        title={t('proxies.swapAllTitle', { label: swapModal?.proxy.label ?? '' })}
         onClose={() => setSwapModal(null)}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setSwapModal(null)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -2317,23 +2396,23 @@ export function ProxiesView({
               disabled={!swapModal || swapModal.plan.length === 0}
               onClick={executeSwapAll}
             >
-              Выполнить Hot-Swap
+              {t('proxies.swapAllConfirm')}
             </button>
           </>
         }
       >
         {swapModal && swapModal.plan.length === 0 ? (
           <p className="sec" style={{ margin: 0 }}>
-            На этом прокси сейчас нет активных слотов.
+            {t('proxies.swapAllEmpty')}
           </p>
         ) : (
           <div className="surface-card">
             <table className="data-grid">
               <thead>
                 <tr>
-                  <th>Проект</th>
-                  <th>Слот</th>
-                  <th>Назначение</th>
+                  <th>{t('proxies.swapColProject')}</th>
+                  <th>{t('proxies.swapColSlot')}</th>
+                  <th>{t('proxies.swapColTarget')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2350,7 +2429,7 @@ export function ProxiesView({
                           → {item.new_proxy_label ?? item.new_proxy_id}
                         </span>
                       ) : (
-                        <span className="pill pill-red">{item.error}</span>
+                        <span className="pill pill-red">{localizeSwapError(item.error, t)}</span>
                       )}
                     </td>
                   </tr>
@@ -2361,26 +2440,25 @@ export function ProxiesView({
         )}
       </ModalDialog>
 
-      {/* Audited Reveal Secret Modal */}
       <ModalDialog
         open={Boolean(revealModal)}
-        title="Секрет прокси (зафиксировано в аудите)"
+        title={t('proxies.revealTitle')}
         onClose={() => setRevealModal(null)}
         footer={
           <button type="button" className="btn btn-primary" onClick={() => setRevealModal(null)}>
-            Закрыть
+            {t('common.close')}
           </button>
         }
       >
         {revealModal && (
           <>
             <div className="pill pill-amber" style={{ alignSelf: 'flex-start' }}>
-              <ShieldAlert size={12} /> Ботам отдавай Slot URL, а не сырой пароль прокси
+              <ShieldAlert size={12} /> {t('proxies.revealWarning')}
             </div>
             <pre className="code-block">{revealModal.formatted_url}</pre>
             {revealModal.rotation_url && (
               <div className="field">
-                <label>Rotation URL</label>
+                <label>{t('proxies.rotationUrlLabel')}</label>
                 <pre className="code-block">{revealModal.rotation_url}</pre>
               </div>
             )}
@@ -2390,54 +2468,52 @@ export function ProxiesView({
               style={{ alignSelf: 'flex-start' }}
               onClick={() => {
                 navigator.clipboard.writeText(revealModal.formatted_url);
-                onToast('Скопировано');
+                onToast(t('common.copied'));
               }}
             >
-              <Copy size={13} /> Скопировать URL
+              <Copy size={13} /> {t('common.copyUrl')}
             </button>
           </>
         )}
       </ModalDialog>
 
-      {/* Keyboard Delete Confirmation Modal */}
       <ModalDialog
         open={confirmDeleteIds.length > 0}
-        title={`Удалить ${confirmDeleteIds.length === 1 ? 'прокси' : `${confirmDeleteIds.length} прокси`}?`}
+        title={tp('proxies.deleteConfirmTitle', confirmDeleteIds.length)}
         onClose={() => setConfirmDeleteIds([])}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setConfirmDeleteIds([])}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button
               type="button"
               className="btn btn-danger"
               onClick={() => handleBulkDeleteIds(confirmDeleteIds)}
             >
-              <Trash2 size={13} /> Удалить ({confirmDeleteIds.length})
+              <Trash2 size={13} /> {t('proxies.deleteConfirmBtn', { count: confirmDeleteIds.length })}
             </button>
           </>
         }
       >
         <p className="sec" style={{ margin: 0, fontSize: 12.5 }}>
-          Активные туннели на выбранных прокси будут закрыты, а записи удалены из локальной базы.
+          {t('proxies.deleteConfirmBody')}
         </p>
       </ModalDialog>
 
-      {/* Keyboard Shortcuts Cheat Sheet Modal */}
       <ModalDialog
         open={shortcutsOpen}
-        title="Горячие клавиши и выделение"
+        title={t('proxies.shortcutsModalTitle')}
         onClose={() => setShortcutsOpen(false)}
         footer={
           <button type="button" className="btn btn-primary" onClick={() => setShortcutsOpen(false)}>
-            Понятно
+            {t('common.gotIt')}
           </button>
         }
       >
         <div className="shortcut-list">
           <div className="shortcut-row">
-            <span className="sec">Поиск по таблице</span>
+            <span className="sec">{t('proxies.scSearch')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Ctrl</kbd>
               <kbd className="kbd">F</kbd>
@@ -2446,29 +2522,29 @@ export function ProxiesView({
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Выделить все прокси</span>
+            <span className="sec">{t('proxies.scSelectAll')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Ctrl</kbd>
               <kbd className="kbd">A</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Протянуть выделение</span>
+            <span className="sec">{t('proxies.scDragSelect')}</span>
             <span className="shortcut-keys">
-              <kbd className="kbd">Зажать □</kbd>
-              <span className="muted">или</span>
+              <kbd className="kbd">{t('proxies.scDragHold')}</kbd>
+              <span className="muted">{t('proxies.scOr')}</span>
               <kbd className="kbd">Shift</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Копировать host:port</span>
+            <span className="sec">{t('proxies.scCopy')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Ctrl</kbd>
               <kbd className="kbd">C</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Навигация по строкам</span>
+            <span className="sec">{t('proxies.scNavigate')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">↑</kbd>
               <kbd className="kbd">↓</kbd>
@@ -2478,44 +2554,44 @@ export function ProxiesView({
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Выбрать активную строку</span>
+            <span className="sec">{t('proxies.scToggleRow')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Space</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Прочекать выбранные</span>
+            <span className="sec">{t('proxies.scCheckSelected')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">R</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Добавить тег</span>
+            <span className="sec">{t('proxies.scAddTag')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">T</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Импорт прокси</span>
+            <span className="sec">{t('proxies.scImport')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">I</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Удалить выбранные</span>
+            <span className="sec">{t('proxies.scDeleteSelected')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Del</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Переключение вкладок</span>
+            <span className="sec">{t('proxies.scSwitchTabs')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Alt</kbd>
-              <kbd className="kbd">1..5</kbd>
+              <kbd className="kbd">1..6</kbd>
             </span>
           </div>
           <div className="shortcut-row">
-            <span className="sec">Закрыть / снять выбор</span>
+            <span className="sec">{t('proxies.scDismiss')}</span>
             <span className="shortcut-keys">
               <kbd className="kbd">Esc</kbd>
             </span>
@@ -2577,6 +2653,7 @@ function ProxyInspectorDrawer({
   onRefresh,
   onToast,
 }: DrawerProps) {
+  const { locale, t } = useI18n();
   const [label, setLabel] = useState(proxy.label);
   const [tags, setTags] = useState(proxy.tags.join(', '));
   const [maxSlots, setMaxSlots] = useState(proxy.max_slots);
@@ -2602,10 +2679,10 @@ function ProxyInspectorDrawer({
     setExpires('');
     try {
       await api.patchProxy(proxy.id, { expires_at: null });
-      onToast('Срок сброшен');
+      onToast(t('proxies.toastExpiryClearedOne'));
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -2616,12 +2693,12 @@ function ProxyInspectorDrawer({
       await api.setShardXDelNp(proxy.id, nextVal);
       onToast(
         nextVal
-          ? `ShardX: IP ${proxy.host} не будет продлеваться (del-np)`
-          : `ShardX: снята пометка del-np для ${proxy.host}`
+          ? t('proxies.toastShardXDelNpOn', { host: proxy.host })
+          : t('proxies.toastShardXDelNpOff', { host: proxy.host })
       );
       onRefresh();
     } catch (e) {
-      onToast(`ShardX ошибка: ${(e as Error).message}`);
+      onToast(t('proxies.toastShardXError', { message: localizeApiError(e, t) }));
     } finally {
       setShardxBusy(false);
     }
@@ -2631,10 +2708,10 @@ function ProxyInspectorDrawer({
     setShardxBusy(true);
     try {
       await api.setShardXSignature(proxy.id, p0fChoice);
-      onToast(`ShardX: p0f отпечаток ${p0fChoice} применён к ${proxy.host}`);
+      onToast(t('proxies.toastShardXSignature', { sig: p0fChoice, host: proxy.host }));
       onRefresh();
     } catch (e) {
-      onToast(`ShardX ошибка: ${(e as Error).message}`);
+      onToast(t('proxies.toastShardXError', { message: localizeApiError(e, t) }));
     } finally {
       setShardxBusy(false);
     }
@@ -2648,16 +2725,16 @@ function ProxyInspectorDrawer({
         status,
         tags: tags
           .split(/[,\s]+/)
-          .map((t) => t.trim())
+          .map((tag) => tag.trim())
           .filter(Boolean),
         expires_at: expires ? new Date(expires).toISOString() : null,
       };
       if (rotUrl.trim()) patch.rotation_url = rotUrl.trim();
       await api.patchProxy(proxy.id, patch);
-      onToast('Сохранено');
+      onToast(t('common.saved'));
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -2670,29 +2747,66 @@ function ProxyInspectorDrawer({
         banDomain.trim(),
         Number.isFinite(ttl) && ttl > 0 ? ttl : undefined
       );
-      onToast(`Забанен ${banDomain.trim()} на ${proxy.label}`);
+      onToast(t('proxies.toastDomainBanned', { domain: banDomain.trim(), label: proxy.label }));
       setBanDomain('');
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
   return (
-    <aside className="inspector" aria-label="Инспектор прокси">
+    <aside className="inspector" aria-label={t('inspector.ariaLabel')}>
       <div className="inspector-header">
-        <div style={{ minWidth: 0 }}>
-          <div className="row-flex" style={{ gap: 7 }}>
-            <StatusDot status={proxy.status} />
-            <strong style={{ fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="row-flex" style={{ gap: 7, flexWrap: 'nowrap' }}>
+            <StatusDot status={proxy.status} t={t} />
+            <strong
+              title={proxy.label}
+              style={{
+                fontSize: 13.5,
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {proxy.label}
             </strong>
           </div>
-          <div className="mono muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-            {proxy.protocol}://{proxy.host}:{proxy.port} · {proxy.kind}
+          <div
+            className="mono muted"
+            title={`${proxy.protocol}://${proxy.host}:${proxy.port}`}
+            style={{
+              fontSize: 11.5,
+              marginTop: 2,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {proxy.protocol}://{proxy.host}:{proxy.port}
+          </div>
+          <div
+            className="muted"
+            title={kindLabel(proxy.kind, t)}
+            style={{
+              fontSize: 11.5,
+              marginTop: 1,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {kindLabel(proxy.kind, t)}
           </div>
         </div>
-        <button type="button" className="btn-icon" onClick={onClose} title="Закрыть (Esc)">
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onClose}
+          title={t('inspector.closeEscTitle')}
+        >
           <X size={15} />
         </button>
       </div>
@@ -2701,30 +2815,30 @@ function ProxyInspectorDrawer({
         <div className="row-flex">
           <button type="button" className="btn btn-xs" disabled={isChecking} onClick={onCheck}>
             <RefreshCw size={12} className={isChecking ? 'pm-spin' : undefined} />{' '}
-            {isChecking ? 'Чек...' : 'Чек'}
+            {isChecking ? t('inspector.btnChecking') : t('inspector.btnCheck')}
           </button>
           <button type="button" className="btn btn-xs" onClick={onSwapAll}>
-            <ArrowLeftRight size={12} /> Hot-Swap
+            <ArrowLeftRight size={12} /> {t('inspector.btnHotSwap')}
           </button>
           {proxy.has_rotation_url && (
             <button type="button" className="btn btn-xs" onClick={onRotate}>
-              <RotateCw size={12} /> Rotate IP
+              <RotateCw size={12} /> {t('inspector.btnRotateIp')}
             </button>
           )}
           <button type="button" className="btn btn-xs" onClick={onReveal}>
-            <Eye size={12} /> Секрет
+            <Eye size={12} /> {t('inspector.btnSecret')}
           </button>
         </div>
 
         <div className="insp-section">
-          <div className="insp-title">Сеть и чистота IP</div>
+          <div className="insp-title">{t('inspector.secNetwork')}</div>
           <div className="kv-grid">
             <div className="kv-item">
-              <span className="kv-label">Exit IP</span>
+              <span className="kv-label">{t('inspector.lblExitIp')}</span>
               <span className="kv-val mono">{proxy.intel?.exit_ip ?? '—'}</span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Гео</span>
+              <span className="kv-label">{t('inspector.lblGeo')}</span>
               <span className="kv-val row-flex" style={{ gap: 5 }}>
                 {proxy.intel?.country_code && <CountryFlag code={proxy.intel.country_code} />}
                 <span>
@@ -2735,28 +2849,28 @@ function ProxyInspectorDrawer({
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">ASN / Тип</span>
+              <span className="kv-label">{t('inspector.lblAsnType')}</span>
               <span className="kv-val" title={proxy.intel?.asn_org ?? ''}>
                 {proxy.intel?.asn ? `AS${proxy.intel.asn}` : '—'}
-                {proxy.intel?.ip_type ? ` · ${proxy.intel.ip_type}` : ''}
+                {proxy.intel?.ip_type ? ` · ${ipTypeLabel(proxy.intel.ip_type, t)}` : ''}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Connect / Ping</span>
+              <span className="kv-label">{t('inspector.lblConnectPing')}</span>
               <span className="kv-val mono">
-                {proxy.intel?.connect_ms ?? '—'} / {proxy.intel?.ping_ms ?? '—'} ms
+                {proxy.intel?.connect_ms ?? '—'} / {proxy.intel?.ping_ms ?? '—'} {t('unit.ms')}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Fraud Score</span>
+              <span className="kv-label">{t('inspector.lblFraudScore')}</span>
               <span className="kv-val mono">
                 {proxy.intel?.fraud_score != null ? `${proxy.intel.fraud_score} / 100` : '—'}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Трафик (In / Out)</span>
+              <span className="kv-label">{t('inspector.lblTraffic')}</span>
               <span className="kv-val mono">
-                {fmtBytes(proxy.bytes_in)} / {fmtBytes(proxy.bytes_out)}
+                {formatBytes(proxy.bytes_in, t)} / {formatBytes(proxy.bytes_out, t)}
               </span>
             </div>
           </div>
@@ -2774,41 +2888,42 @@ function ProxyInspectorDrawer({
           )}
         </div>
 
-        {/* ShardX Cloud Controls (shown automatically for ShardX-synced proxies) */}
         {proxy.provider_meta?.provider_kind === 'shardx' && proxy.provider_meta.order_id != null && (
           <div className="insp-section">
             <div className="insp-title">
               <span className="row-flex" style={{ gap: 6 }}>
-                <ShardXIcon size={13} /> ShardX Cloud
+                <ShardXIcon size={13} /> {t('inspector.secShardX')}
               </span>
               <span className="mono muted">#{proxy.provider_meta.order_id}</span>
             </div>
             <div className="kv-grid">
               <div className="kv-item">
-                <span className="kv-label">Продукт</span>
+                <span className="kv-label">{t('inspector.lblProduct')}</span>
                 <span className="kv-val">{proxy.provider_meta.product_name ?? 'DC / ISP'}</span>
               </div>
               <div className="kv-item">
-                <span className="kv-label">Автопродление</span>
+                <span className="kv-label">{t('inspector.lblAutoRenewal')}</span>
                 <span className="kv-val">
                   {proxy.provider_meta.del_np ? (
-                    <span className="pill pill-red">Не продлевать</span>
+                    <span className="pill pill-red">{t('inspector.delNpBadge')}</span>
                   ) : proxy.provider_meta.auto_renewal ? (
-                    <span className="pill pill-green">Вкл</span>
+                    <span className="pill pill-green">{t('common.on')}</span>
                   ) : (
-                    <span className="muted">Выкл</span>
+                    <span className="muted">{t('common.off')}</span>
                   )}
                 </span>
               </div>
               <div className="kv-item">
-                <span className="kv-label">Оплачено до</span>
+                <span className="kv-label">{t('inspector.lblPaidUntil')}</span>
                 <span className="kv-val mono">
-                  {proxy.expires_at ? new Date(proxy.expires_at).toLocaleDateString() : '—'}
+                  {proxy.expires_at ? formatDate(proxy.expires_at, locale) : '—'}
                 </span>
               </div>
               <div className="kv-item">
-                <span className="kv-label">TCP / p0f ОС</span>
-                <span className="kv-val mono">{proxy.provider_meta.p0f_signature ?? 'по умолч.'}</span>
+                <span className="kv-label">{t('inspector.lblP0fOs')}</span>
+                <span className="kv-val mono">
+                  {proxy.provider_meta.p0f_signature ?? t('inspector.p0fDefault')}
+                </span>
               </div>
             </div>
 
@@ -2816,7 +2931,7 @@ function ProxyInspectorDrawer({
               <select
                 className="select mono"
                 style={{ flex: 1, height: 28, fontSize: 12 }}
-                aria-label="TCP p0f OS signature"
+                aria-label={t('inspector.p0fAria')}
                 value={p0fChoice}
                 onChange={(e) => setP0fChoice(e.target.value)}
                 disabled={shardxBusy}
@@ -2833,9 +2948,9 @@ function ProxyInspectorDrawer({
                 className="btn btn-xs"
                 disabled={shardxBusy}
                 onClick={handleShardXSignature}
-                title="Требует активного аддона p0f_slots в заказе ShardX"
+                title={t('inspector.p0fApplyTitle')}
               >
-                Задать p0f
+                {t('inspector.p0fApplyBtn')}
               </button>
             </div>
 
@@ -2847,22 +2962,22 @@ function ProxyInspectorDrawer({
               onClick={handleShardXDelNp}
             >
               {proxy.provider_meta.del_np
-                ? 'Отменить del-np (продлевать снова)'
-                : 'Не продлевать этот IP (del-np)'}
+                ? t('inspector.delNpCancelBtn')
+                : t('inspector.delNpMarkBtn')}
             </button>
           </div>
         )}
 
         <div className="insp-section">
           <div className="insp-title">
-            <span>Слоты на этом прокси</span>
+            <span>{t('inspector.secSlots')}</span>
             <span className="mono">
               {boundSlots.length}/{proxy.max_slots}
             </span>
           </div>
           {boundSlots.length === 0 ? (
             <div className="muted" style={{ fontSize: 12 }}>
-              Свободен — слоты не привязаны.
+              {t('inspector.slotsEmpty')}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2891,10 +3006,10 @@ function ProxyInspectorDrawer({
                     className="btn btn-xs"
                     onClick={() => {
                       navigator.clipboard.writeText(s.http_proxy_url);
-                      onToast('Скопирован HTTP Slot URL');
+                      onToast(t('proxies.toastCopiedSlotUrl'));
                     }}
                   >
-                    <Copy size={11} /> URL
+                    <Copy size={11} /> {t('inspector.btnUrl')}
                   </button>
                 </div>
               ))}
@@ -2903,7 +3018,7 @@ function ProxyInspectorDrawer({
         </div>
 
         <div className="insp-section">
-          <div className="insp-title">Пер-доменное здоровье</div>
+          <div className="insp-title">{t('inspector.secDomainHealth')}</div>
           {proxy.domain_health.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               {proxy.domain_health.map((d) => (
@@ -2934,22 +3049,22 @@ function ProxyInspectorDrawer({
                       className="btn btn-xs"
                       onClick={async () => {
                         await api.unbanDomain(proxy.id, d.domain_key);
-                        onToast(`Разбанен ${d.domain_key}`);
+                        onToast(t('proxies.toastDomainUnbanned', { domain: d.domain_key }));
                         onRefresh();
                       }}
                     >
-                      Разбанить
+                      {t('inspector.unbanBtn')}
                     </button>
                   ) : (
                     <span
                       className={`pill ${d.state === 'healthy' ? 'pill-green' : 'pill-amber'}`}
-                      title={formatDomainPillTooltip(d)}
+                      title={formatDomainPillTooltip(d, locale, t)}
                     >
                       {d.state === 'healthy'
-                        ? 'Работает'
+                        ? t('domainState.healthy')
                         : d.state === 'half_open'
-                        ? 'Проверка'
-                        : 'Ошибки'}
+                        ? t('domainState.half_open')
+                        : t('domainState.degraded')}
                     </span>
                   )}
                 </div>
@@ -2960,14 +3075,14 @@ function ProxyInspectorDrawer({
             <input
               className="input"
               style={{ flex: 1, minWidth: 0 }}
-              placeholder="Забанить домен (api.example.com)"
+              placeholder={t('inspector.banDomainPlaceholder')}
               value={banDomain}
               onChange={(e) => setBanDomain(e.target.value)}
             />
             <input
               className="input mono"
               style={{ width: 54 }}
-              title="TTL (минут)"
+              title={t('inspector.banTtlTitle')}
               value={banTtl}
               onChange={(e) => setBanTtl(e.target.value)}
             />
@@ -2978,29 +3093,29 @@ function ProxyInspectorDrawer({
         </div>
 
         <div className="insp-section">
-          <div className="insp-title">Параметры</div>
+          <div className="insp-title">{t('inspector.secParams')}</div>
           <div className="field">
-            <label>Название</label>
+            <label>{t('inspector.lblName')}</label>
             <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} />
           </div>
           <div className="form-grid" style={{ gridTemplateColumns: '1fr 90px' }}>
             <div className="field">
-              <label>Статус</label>
+              <label>{t('inspector.lblStatus')}</label>
               <select
                 className="select"
                 value={status}
                 onChange={(e) => setStatus(e.target.value as ProxyStatus)}
               >
-                <option value="active">active</option>
-                <option value="degraded">degraded</option>
-                <option value="draining">draining</option>
-                <option value="disabled">disabled</option>
-                <option value="payment_required">payment_required</option>
-                <option value="expired">expired</option>
+                <option value="active">{t('status.active')}</option>
+                <option value="degraded">{t('status.degraded')}</option>
+                <option value="draining">{t('status.draining')}</option>
+                <option value="disabled">{t('status.disabled')}</option>
+                <option value="payment_required">{t('status.payment_required')}</option>
+                <option value="expired">{t('status.expired')}</option>
               </select>
             </div>
             <div className="field">
-              <label>Макс. слотов</label>
+              <label>{t('inspector.lblMaxSlots')}</label>
               <input
                 className="input mono"
                 type="number"
@@ -3011,11 +3126,13 @@ function ProxyInspectorDrawer({
             </div>
           </div>
           <div className="field">
-            <label>Теги (через запятую)</label>
+            <label>{t('inspector.lblTagsComma')}</label>
             <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
           </div>
           <div className="field">
-            <label>Истекает {proxy.provider_id ? '(синхронизируется по API)' : '(опционально)'}</label>
+            <label>
+              {proxy.provider_id ? t('inspector.lblExpiresApi') : t('inspector.lblExpiresOpt')}
+            </label>
             <div className="row-flex" style={{ flexWrap: 'nowrap', gap: 6 }}>
               <input
                 className="input"
@@ -3028,19 +3145,21 @@ function ProxyInspectorDrawer({
                 <button
                   type="button"
                   className="btn btn-xs"
-                  title="Сбросить срок"
+                  title={t('inspector.clearExpiryTitle')}
                   onClick={clearExpiryNow}
                 >
-                  <X size={12} /> Сбросить
+                  <X size={12} /> {t('common.reset')}
                 </button>
               )}
             </div>
           </div>
           <div className="field">
-            <label>Ссылка смены IP (если мобильный)</label>
+            <label>{t('inspector.lblRotationUrl')}</label>
             <input
               className="input"
-              placeholder={proxy.has_rotation_url ? '•••••••• (задана)' : 'https://...'}
+              placeholder={
+                proxy.has_rotation_url ? t('inspector.rotUrlSetPlaceholder') : 'https://...'
+              }
               value={rotUrl}
               onChange={(e) => setRotUrl(e.target.value)}
             />
@@ -3051,15 +3170,15 @@ function ProxyInspectorDrawer({
               className="btn btn-xs btn-danger"
               onClick={async () => {
                 await api.deleteProxy(proxy.id);
-                onToast(`Удалён ${proxy.label}`);
+                onToast(t('proxies.toastDeletedOne', { label: proxy.label }));
                 onClose();
                 onRefresh();
               }}
             >
-              <Trash2 size={12} /> Удалить
+              <Trash2 size={12} /> {t('common.delete')}
             </button>
             <button type="button" className="btn btn-xs btn-primary" onClick={saveEdit}>
-              Сохранить
+              {t('common.save')}
             </button>
           </div>
         </div>
@@ -3095,16 +3214,21 @@ function pingColor(ms: number): string {
   return 'var(--red)';
 }
 
-function formatPingTooltip(p: ProxyView, live?: CheckProgressEvent): string {
+function formatPingTooltip(
+  p: ProxyView,
+  live: CheckProgressEvent | undefined,
+  locale: Locale,
+  t: TranslateFn
+): string {
   const parts: string[] = [];
   const conn = live?.connect_ms ?? p.intel?.connect_ms;
   const http = live?.ping_ms ?? p.intel?.ping_ms;
-  if (conn != null) parts.push(`L4 Connect: ${conn} ms`);
-  if (http != null) parts.push(`HTTPS Ping: ${http} ms`);
+  if (conn != null) parts.push(t('proxies.pingTooltipConnect', { ms: conn }));
+  if (http != null) parts.push(t('proxies.pingTooltipHttps', { ms: http }));
   if (p.intel?.checked_at) {
-    parts.push(`Проверено: ${new Date(p.intel.checked_at).toLocaleTimeString()}`);
+    parts.push(t('proxies.pingTooltipChecked', { time: formatTime(p.intel.checked_at, locale) }));
   }
-  parts.push('Клик — быстро проверить пинг (Tier 0)');
+  parts.push(t('proxies.pingTooltipClick'));
   return parts.join(' · ');
 }
 
@@ -3117,60 +3241,109 @@ function formatIpTypeShort(t: string | null | undefined): string | null {
   return null;
 }
 
+function ipTypeLabel(raw: string, t: TranslateFn): string {
+  switch (raw.toLowerCase()) {
+    case 'isp':
+      return t('ipType.isp');
+    case 'hosting':
+      return t('ipType.hosting');
+    case 'datacenter':
+      return t('ipType.datacenter');
+    case 'mobile':
+      return t('ipType.mobile');
+    default:
+      return t('ipType.unknown');
+  }
+}
+
+function kindLabel(kind: ProxyKind, t: TranslateFn): string {
+  switch (kind) {
+    case 'static_dc':
+      return t('kind.static_dc');
+    case 'static_isp':
+      return t('kind.static_isp');
+    case 'residential':
+      return t('kind.residential');
+    case 'mobile':
+      return t('kind.mobile');
+  }
+}
+
+function statusLabel(status: ProxyStatus, t: TranslateFn): string {
+  switch (status) {
+    case 'active':
+      return t('status.active');
+    case 'degraded':
+      return t('status.degraded');
+    case 'draining':
+      return t('status.draining');
+    case 'disabled':
+      return t('status.disabled');
+    case 'expired':
+      return t('status.expired');
+    case 'payment_required':
+      return t('status.payment_required');
+  }
+}
+
 function isExpiringSoon(iso: string): boolean {
   const hrs = (new Date(iso).getTime() - Date.now()) / 3600_000;
   return hrs >= 0 && hrs <= 72;
 }
 
-function groupLabel(g: GroupByKey): string {
+function groupLabel(g: GroupByKey, t: TranslateFn): string {
   switch (g) {
     case 'none':
-      return 'Нет';
+      return t('proxies.group.none');
     case 'country':
-      return 'Страна';
+      return t('proxies.group.country');
     case 'asn':
-      return 'ASN';
+      return t('proxies.group.asn');
     case 'status':
-      return 'Статус';
+      return t('proxies.group.status');
     case 'tag':
-      return 'Тег';
+      return t('proxies.group.tag');
   }
 }
 
-function sortLabel(s: { key: SortKey; dir: SortDir } | null): string {
-  if (!s) return 'По умолч.';
+function sortLabel(s: { key: SortKey; dir: SortDir } | null, t: TranslateFn): string {
+  if (!s) return t('common.defaultShort');
   const arrow = s.dir === 'asc' ? '↑' : '↓';
   switch (s.key) {
     case 'proxy':
-      return `IP ${arrow}`;
+      return t('proxies.sortShort.proxy', { arrow });
     case 'geo':
-      return `Гео ${arrow}`;
+      return t('proxies.sortShort.geo', { arrow });
     case 'latency':
-      return `Пинг ${arrow}`;
+      return t('proxies.sortShort.latency', { arrow });
     case 'purity':
-      return `Чистота ${arrow}`;
+      return t('proxies.sortShort.purity', { arrow });
     case 'slots':
-      return `Слоты ${arrow}`;
+      return t('proxies.sortShort.slots', { arrow });
     case 'expires':
-      return `Срок ${arrow}`;
+      return t('proxies.sortShort.expires', { arrow });
   }
 }
 
-function formatDomainPillTooltip(d: ProxyView['domain_health'][number]): string {
+function formatDomainPillTooltip(
+  d: ProxyView['domain_health'][number],
+  locale: Locale,
+  t: TranslateFn
+): string {
   const stats = `403: ${d.l7_403_1h}, 429: ${d.l7_429_1h}, L4: ${d.l4_errors_1h}, 200: ${d.l7_200_1h}`;
   if (d.state === 'banned') {
     const until = d.banned_until
-      ? ` до ${new Date(d.banned_until).toLocaleTimeString()}`
+      ? t('proxies.domainTooltipBannedUntil', { time: formatTime(d.banned_until, locale) })
       : '';
-    return `${d.domain_key} — пауза (бан)${until}. Остальные домены работают (${stats})`;
+    return t('proxies.domainTooltipBanned', { domain: d.domain_key, until, stats });
   }
   if (d.state === 'half_open') {
-    return `${d.domain_key} — 15-мин пауза истекла, ждёт первого успешного 200 OK (${stats})`;
+    return t('proxies.domainTooltipHalfOpen', { domain: d.domain_key, stats });
   }
   if (d.state === 'degraded') {
-    return `${d.domain_key} — были ошибки (${stats}), но ещё не в бане. Исчезнет после первого 200 OK`;
+    return t('proxies.domainTooltipDegraded', { domain: d.domain_key, stats });
   }
-  return `${d.domain_key} — работает (${stats})`;
+  return t('proxies.domainTooltipHealthy', { domain: d.domain_key, stats });
 }
 
 function tierShortLabel(t: CheckTier): string {
@@ -3186,7 +3359,7 @@ function tierShortLabel(t: CheckTier): string {
   }
 }
 
-function StatusDot({ status }: { status: ProxyStatus }) {
+function StatusDot({ status, t }: { status: ProxyStatus; t: TranslateFn }) {
   const cls =
     status === 'active'
       ? 'dot-green'
@@ -3195,21 +3368,5 @@ function StatusDot({ status }: { status: ProxyStatus }) {
       : status === 'payment_required' || status === 'expired'
       ? 'dot-red'
       : 'dot-muted';
-  return <span className={`dot ${cls}`} title={status} />;
-}
-
-function formatExpiry(iso: string | null): string {
-  if (!iso) return '—';
-  const diffMs = new Date(iso).getTime() - Date.now();
-  const hrs = Math.round(diffMs / 3600_000);
-  if (hrs < 0) return 'истёк';
-  if (hrs < 48) return `${hrs}ч`;
-  return `${Math.round(hrs / 24)}д`;
-}
-
-function fmtBytes(b: number): string {
-  if (b < 1024) return `${b}B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)}K`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)}M`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)}G`;
+  return <span className={`dot ${cls}`} title={statusLabel(status, t)} />;
 }

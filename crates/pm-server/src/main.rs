@@ -5,6 +5,7 @@ mod icon;
 mod routes;
 mod state;
 mod tray;
+mod tray_i18n;
 mod ui_embed;
 
 use anyhow::{Context, Result};
@@ -21,7 +22,7 @@ use std::fs::OpenOptions;
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
@@ -219,6 +220,13 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
 
         let intel = Arc::new(OfflineIntelEngine::load(&data_dir));
         let checker = CheckerService::new(store.clone(), intel, cli.check_concurrency);
+        let initial_locale = store
+            .get_app_setting("locale")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| tray_i18n::TrayLocale::from_code(&s))
+            .unwrap_or(tray_i18n::TrayLocale::En);
 
         let state = AppState {
             store,
@@ -233,6 +241,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             allow_private_rotation: cli.allow_private_rotation,
             ui_url: ui_url.clone(),
             proxy_bind_display: proxy_display.clone(),
+            locale: Arc::new(AtomicU8::new(initial_locale as u8)),
             shutdown: shutdown.clone(),
         };
 

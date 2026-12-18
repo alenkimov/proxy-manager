@@ -77,13 +77,15 @@ impl CheckerService {
                 .set_proxy_status(proxy_id, ProxyStatus::PaymentRequired)
                 .await?;
             self.store
-                .create_alert(
+                .create_alert_i18n(
                     "payment_required",
                     AlertSeverity::Critical,
                     Some(proxy_id),
                     None,
                     None,
                     &format!("Check detected HTTP 402 on proxy '{}'", raw.label),
+                    "alert.payment_required_check",
+                    serde_json::json!({ "label": raw.label }),
                 )
                 .await?;
         } else if raw.status != ProxyStatus::Disabled && raw.status != ProxyStatus::Expired {

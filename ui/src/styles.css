@@ -719,6 +719,7 @@ table.data-grid tbody tr:focus-within .row-actions {
 .btn-icon {
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
   padding: 0;
   border-radius: 5px;
   border: 1px solid transparent;
@@ -925,7 +926,7 @@ dialog::backdrop {
 
 .form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 10px;
 }
 
@@ -933,6 +934,7 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .field label {

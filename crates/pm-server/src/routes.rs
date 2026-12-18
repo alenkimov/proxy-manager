@@ -1,4 +1,5 @@
 use crate::state::AppState;
+use crate::tray_i18n::TrayLocale;
 use crate::ui_embed::serve_ui;
 use axum::{
     Json, Router,
@@ -26,21 +27,52 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 
-pub struct ApiError(StatusCode, String);
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+    code: Option<&'static str>,
+    params: Option<serde_json::Value>,
+}
+
+impl ApiError {
+    fn coded(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        params: Option<serde_json::Value>,
+    ) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: Some(code),
+            params,
+        }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(serde_json::json!({ "error": self.1 })),
-        )
-            .into_response()
+        let mut body = serde_json::Map::new();
+        body.insert("error".into(), serde_json::Value::String(self.message));
+        if let Some(code) = self.code {
+            body.insert("error_code".into(), serde_json::Value::String(code.into()));
+        }
+        if let Some(params) = self.params {
+            body.insert("error_params".into(), params);
+        }
+        (self.status, Json(serde_json::Value::Object(body))).into_response()
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
-        ApiError(StatusCode::BAD_REQUEST, err.to_string())
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: err.to_string(),
+            code: None,
+            params: None,
+        }
     }
 }
 
@@ -84,7 +116,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/alerts/ack-all", post(ack_all_alerts))
         .route("/alerts/{id}/ack", post(ack_alert))
         .route("/feeds/status", get(get_feeds_status))
-        .route("/feeds/refresh", post(refresh_feeds));
+        .route("/feeds/refresh", post(refresh_feeds))
+        .route("/settings/locale", get(get_locale).put(put_locale));
 
     Router::new()
         .route("/healthz", get(healthz))
@@ -111,6 +144,7 @@ async fn get_summary(State(state): State<AppState>) -> Result<Json<serde_json::V
         "feeds": feeds,
         "proxy_bind": state.proxy_bind_display,
         "ui_url": state.ui_url,
+        "locale": state.current_locale().as_code(),
     })))
 }
 
@@ -281,7 +315,7 @@ async fn patch_proxy(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let found = state.store.patch_proxy(&id, patch).await?;
     if !found {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     }
     let _ = state.reload_snapshot().await;
     state.notify_change("proxies");
@@ -295,7 +329,7 @@ async fn delete_proxy(
     let cancelled = state.registry.cancel_for_proxy(&id);
     let found = state.store.delete_proxy(&id).await?;
     if !found {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     }
     let _ = state.reload_snapshot().await;
     state.notify_change("proxies");
@@ -307,7 +341,7 @@ async fn reveal_proxy(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(secret) = state.store.reveal_proxy_secret(&id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     };
     Ok(Json(serde_json::to_value(secret).unwrap()))
 }
@@ -317,7 +351,7 @@ async fn rotate_proxy(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(raw) = state.store.get_raw_proxy(&id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     };
     let proxies = state.store.list_proxies().await?;
     let before_ip = proxies
@@ -443,9 +477,11 @@ async fn create_project(
         Err(err) => {
             let msg = err.to_string();
             if msg.contains("UNIQUE constraint failed") {
-                return Err(ApiError(
+                return Err(ApiError::coded(
                     StatusCode::CONFLICT,
-                    "project with this slug already exists".into(),
+                    "err.project_slug_exists",
+                    "project with this slug already exists",
+                    None,
                 ));
             }
             return Err(err.into());
@@ -479,7 +515,7 @@ async fn delete_slot(
     let cancelled = state.registry.cancel_for_slot(&id, None);
     let found = state.store.delete_slot(&id).await?;
     if !found {
-        return Err(ApiError(StatusCode::NOT_FOUND, "slot not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.slot_not_found", "slot not found", None));
     }
     let _ = state.reload_snapshot().await;
     state.notify_change("slots");
@@ -534,7 +570,7 @@ async fn lease_slot_direct(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(slot) = state.store.get_slot(&id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "slot not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.slot_not_found", "slot not found", None));
     };
     let projects = state.store.list_projects().await?;
     let allowed = projects
@@ -543,19 +579,23 @@ async fn lease_slot_direct(
         .map(|p| p.allow_direct_credentials)
         .unwrap_or(false);
     if !allowed {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::FORBIDDEN,
-            "direct credential lease is disabled for this project (Vault boundary enforced)".into(),
+            "err.direct_lease_disabled",
+            "direct credential lease is disabled for this project (Vault boundary enforced)",
+            None,
         ));
     }
     let Some(ref proxy_id) = slot.primary_proxy_id else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::SERVICE_UNAVAILABLE,
-            "slot has no assigned proxy".into(),
+            "err.slot_no_proxy",
+            "slot has no assigned proxy",
+            None,
         ));
     };
     let Some(secret) = state.store.reveal_proxy_secret(proxy_id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     };
     Ok(Json(serde_json::json!({
         "slot_id": id,
@@ -607,9 +647,11 @@ async fn ingest_telemetry(
                 "dropped": batch.len(),
             })))
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(ApiError(
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(ApiError::coded(
             StatusCode::SERVICE_UNAVAILABLE,
-            "telemetry worker shutting down".into(),
+            "err.telemetry_shutting_down",
+            "telemetry worker shutting down",
+            None,
         )),
     }
 }
@@ -685,9 +727,12 @@ async fn upsert_shardx_provider(
         if !key.trim().is_empty() {
             let client = ShardXClient::new(key.clone(), req.preferred_protocol)?;
             client.get_me().await.map_err(|e| {
-                ApiError(
+                let detail = e.to_string();
+                ApiError::coded(
                     StatusCode::BAD_REQUEST,
-                    format!("Не удалось проверить API-ключ ShardX: {e}"),
+                    "err.shardx_verify_failed",
+                    format!("Failed to verify ShardX API key: {detail}"),
+                    Some(serde_json::json!({ "detail": detail })),
                 )
             })?;
         }
@@ -705,9 +750,11 @@ async fn upsert_shardx_provider(
         .await?;
 
     if !provider.has_credentials {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "Укажите API-ключ ShardX".into(),
+            "err.shardx_key_required",
+            "ShardX API key is required",
+            None,
         ));
     }
 
@@ -737,7 +784,7 @@ async fn delete_provider(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let deleted = state.store.delete_provider(&id).await?;
     if !deleted {
-        return Err(ApiError(StatusCode::NOT_FOUND, "provider not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.provider_not_found", "provider not found", None));
     }
     state.notify_change("providers");
     state.notify_change("proxies");
@@ -768,25 +815,31 @@ async fn shardx_proxy_del_np(
     Json(req): Json<DelNpReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(proxy) = state.store.get_proxy_view(&proxy_id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     };
     let Some(provider_id) = proxy.provider_id.as_deref() else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "Этот прокси не привязан к провайдеру ShardX".into(),
+            "err.proxy_not_shardx",
+            "This proxy is not linked to a ShardX provider",
+            None,
         ));
     };
     let mut meta = proxy.provider_meta.clone().unwrap_or_default();
     let Some(order_id) = meta.order_id else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "У прокси отсутствует order_id ShardX".into(),
+            "err.shardx_order_id_missing",
+            "Proxy is missing a ShardX order_id",
+            None,
         ));
     };
     let Some(secret) = state.store.get_provider_secret(provider_id).await? else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "API-ключ ShardX не найден".into(),
+            "err.shardx_key_not_found",
+            "ShardX API key not found",
+            None,
         ));
     };
 
@@ -829,25 +882,31 @@ async fn shardx_proxy_signature(
     Json(req): Json<SignatureReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(proxy) = state.store.get_proxy_view(&proxy_id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "proxy not found".into()));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
     };
     let Some(provider_id) = proxy.provider_id.as_deref() else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "Этот прокси не привязан к провайдеру ShardX".into(),
+            "err.proxy_not_shardx",
+            "This proxy is not linked to a ShardX provider",
+            None,
         ));
     };
     let mut meta = proxy.provider_meta.clone().unwrap_or_default();
     let Some(order_id) = meta.order_id else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "У прокси отсутствует order_id ShardX".into(),
+            "err.shardx_order_id_missing",
+            "Proxy is missing a ShardX order_id",
+            None,
         ));
     };
     let Some(secret) = state.store.get_provider_secret(provider_id).await? else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
-            "API-ключ ShardX не найден".into(),
+            "err.shardx_key_not_found",
+            "ShardX API key not found",
+            None,
         ));
     };
 
@@ -892,9 +951,11 @@ async fn shardx_order_auto_renewal(
     Json(req): Json<AutoRenewalReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(secret) = state.store.get_provider_secret(&provider_id).await? else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::NOT_FOUND,
-            "API-ключ ShardX не найден".into(),
+            "err.shardx_key_not_found",
+            "ShardX API key not found",
+            None,
         ));
     };
     let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
@@ -917,9 +978,11 @@ async fn shardx_order_renew(
     Path((provider_id, order_id)): Path<(String, i64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(secret) = state.store.get_provider_secret(&provider_id).await? else {
-        return Err(ApiError(
+        return Err(ApiError::coded(
             StatusCode::NOT_FOUND,
-            "API-ключ ShardX не найден".into(),
+            "err.shardx_key_not_found",
+            "ShardX API key not found",
+            None,
         ));
     };
     let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
@@ -929,4 +992,110 @@ async fn shardx_order_renew(
         "ok": true,
         "message": msg,
     })))
+}
+
+async fn get_locale(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "locale": state.current_locale().as_code(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetLocaleReq {
+    locale: String,
+}
+
+async fn put_locale(
+    State(state): State<AppState>,
+    Json(req): Json<SetLocaleReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(locale) = TrayLocale::from_code(&req.locale) else {
+        return Err(ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "err.invalid_locale",
+            "Unsupported locale (expected 'en' or 'ru')",
+            None,
+        ));
+    };
+    state
+        .store
+        .set_app_setting("locale", locale.as_code())
+        .await?;
+    state.set_locale(locale);
+    Ok(Json(serde_json::json!({
+        "locale": locale.as_code(),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_swap::ArcSwap;
+    use dashmap::DashSet;
+    use pm_checker::CheckerService;
+    use pm_checker::intel::OfflineIntelEngine;
+    use pm_core::crypto::SecretVault;
+    use pm_core::db::Store;
+    use pm_dataplane::{ActiveTunnelRegistry, DataPlaneMetrics};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, AtomicU64};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    async fn make_test_state() -> AppState {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([13u8; 32]))
+            .await
+            .unwrap();
+        let snap = store.compile_routing_snapshot(1).await.unwrap();
+        let (telemetry_tx, _) = mpsc::channel(16);
+        let (sse_tx, _) = broadcast::channel(16);
+        let intel = Arc::new(OfflineIntelEngine::load(&std::env::temp_dir().join("pm_test_intel_none")));
+        let checker = CheckerService::new(store.clone(), intel, 2);
+        AppState {
+            store,
+            snapshot: Arc::new(ArcSwap::from_pointee(snap)),
+            snapshot_ver: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(DataPlaneMetrics::default()),
+            registry: Arc::new(ActiveTunnelRegistry::default()),
+            checker,
+            in_flight_checks: Arc::new(DashSet::new()),
+            telemetry_tx,
+            sse_tx,
+            allow_private_rotation: false,
+            ui_url: "http://127.0.0.1:8090".into(),
+            proxy_bind_display: "127.0.0.1:1080".into(),
+            locale: Arc::new(AtomicU8::new(TrayLocale::En as u8)),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn locale_endpoint_persists_updates_atomic_and_rejects_invalid() {
+        let state = make_test_state().await;
+
+        let Json(initial) = get_locale(State(state.clone())).await;
+        assert_eq!(initial["locale"], "en");
+
+        let Json(updated) = put_locale(
+            State(state.clone()),
+            Json(SetLocaleReq { locale: "ru".into() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["locale"], "ru");
+        assert_eq!(state.current_locale(), TrayLocale::Ru);
+        assert_eq!(
+            state.store.get_app_setting("locale").await.unwrap().as_deref(),
+            Some("ru")
+        );
+
+        let err = put_locale(
+            State(state.clone()),
+            Json(SetLocaleReq { locale: "de".into() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, Some("err.invalid_locale"));
+    }
 }

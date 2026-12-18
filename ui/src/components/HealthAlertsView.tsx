@@ -1,6 +1,15 @@
 import { useMemo, useState } from 'react';
 import { Check, CheckCheck, Unlock } from 'lucide-react';
 import { api } from '../api';
+import {
+  localizeAlert,
+  localizeApiError,
+  localizeEventDetail,
+  localizeEventType,
+} from '../i18n/backend';
+import { useI18n } from '../i18n/context';
+import { formatDateTime, formatTime } from '../i18n/format';
+import type { TranslateFn, Locale } from '../i18n';
 import type { AlertView, DomainHealthState, DomainHealthView, EventLogEntry, ProxyView } from '../types';
 import { CountryFlag } from './CountryFlag';
 
@@ -13,6 +22,7 @@ interface Props {
 }
 
 export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast }: Props) {
+  const { locale, t, tp } = useI18n();
   const [showAcked, setShowAcked] = useState(false);
 
   const proxyById = useMemo(() => {
@@ -39,10 +49,10 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
   const handleAckAll = async () => {
     try {
       const res = await api.ackAllAlerts();
-      onToast(`Скрыто уведомлений: ${res.acknowledged}`);
+      onToast(tp('health.toastDismissedAll', res.acknowledged));
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -50,9 +60,10 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
     <>
       <header className="command-bar">
         <div className="command-left">
-          <span className="page-title">Здоровье и алерты</span>
+          <span className="page-title">{t('health.title')}</span>
           <span className="muted" style={{ fontSize: 12 }}>
-            {openAlertsCount} активных · {domainRows.length} доменных записей
+            {tp('health.activeAlertsCount', openAlertsCount)} ·{' '}
+            {tp('health.domainRecordsCount', domainRows.length)}
           </span>
         </div>
       </header>
@@ -61,21 +72,30 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
         <section className="surface-card">
           <div className="surface-card-head">
             <div className="row-flex" style={{ gap: 8 }}>
-              <strong style={{ fontSize: 12.5 }}>Уведомления</strong>
+              <strong style={{ fontSize: 12.5 }}>{t('health.alertsTitle')}</strong>
               {openAlertsCount > 0 && <span className="pill pill-amber">{openAlertsCount}</span>}
             </div>
             <div className="row-flex" style={{ gap: 8 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-sec)', cursor: 'pointer' }}>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 11.5,
+                  color: 'var(--text-sec)',
+                  cursor: 'pointer',
+                }}
+              >
                 <input
                   type="checkbox"
                   checked={showAcked}
                   onChange={(e) => setShowAcked(e.target.checked)}
                 />
-                Показать скрытые ({alerts.length - openAlertsCount})
+                {t('health.showDismissed', { count: alerts.length - openAlertsCount })}
               </label>
               {openAlertsCount > 0 && (
                 <button type="button" className="btn btn-xs" onClick={handleAckAll}>
-                  <CheckCheck size={12} /> Скрыть все
+                  <CheckCheck size={12} /> {t('health.dismissAllBtn')}
                 </button>
               )}
             </div>
@@ -83,19 +103,17 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
 
           {visibleAlerts.length === 0 ? (
             <div className="surface-card-body muted">
-              {alerts.length === 0
-                ? 'Проблем не зафиксировано — все прокси работают штатно.'
-                : 'Активных уведомлений нет. Включи «Показать скрытые», чтобы посмотреть историю.'}
+              {alerts.length === 0 ? t('health.emptyNoIssues') : t('health.emptyAllDismissed')}
             </div>
           ) : (
             <table className="data-grid">
               <thead>
                 <tr>
-                  <th style={{ width: 96 }}>Уровень</th>
-                  <th style={{ width: 155 }}>Что случилось</th>
-                  <th>Прокси / детали</th>
-                  <th style={{ width: 136 }}>Время</th>
-                  <th style={{ width: 150, textAlign: 'right' }}></th>
+                  <th style={{ width: 96 }}>{t('health.colSeverity')}</th>
+                  <th style={{ width: 155 }}>{t('health.colIssue')}</th>
+                  <th>{t('health.colDetails')}</th>
+                  <th style={{ width: 156 }}>{t('health.colTime')}</th>
+                  <th style={{ width: 156, textAlign: 'right' }}></th>
                 </tr>
               </thead>
               <tbody>
@@ -106,7 +124,7 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                       ? prx.domain_health.find((d) => d.domain_key === a.domain_key)
                       : undefined;
                   const stillBanned = activeDomainHealth?.state === 'banned';
-                  const formatted = formatHumanAlert(a, prx);
+                  const formatted = localizeAlert(a, t, prx);
 
                   return (
                     <tr
@@ -123,10 +141,10 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               : 'pill-blue'
                           }`}
                         >
-                          {severityLabel(a.severity)}
+                          {severityLabel(a.severity, t)}
                         </span>
                       </td>
-                      <td style={{ fontWeight: 500 }}>{alertKindLabel(a.kind)}</td>
+                      <td style={{ fontWeight: 500 }}>{alertKindLabel(a.kind, t)}</td>
                       <td style={{ whiteSpace: 'normal', paddingTop: 8, paddingBottom: 8 }}>
                         {prx && (
                           <div className="row-flex" style={{ gap: 6, marginBottom: 3 }}>
@@ -145,9 +163,9 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               <span
                                 className="pill pill-green"
                                 style={{ fontSize: 10 }}
-                                title="15-минутная пауза уже истекла, прокси снова доступен для этого домена"
+                                title={t('health.pauseExpiredTitle')}
                               >
-                                пауза прошла
+                                {t('health.pauseExpiredBadge')}
                               </span>
                             )}
                           </div>
@@ -160,7 +178,7 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                         )}
                       </td>
                       <td className="mono muted" style={{ fontSize: 11.5 }}>
-                        {new Date(a.created_at).toLocaleString()}
+                        {formatDateTime(a.created_at, locale)}
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <div className="row-flex" style={{ justifyContent: 'flex-end', gap: 5 }}>
@@ -170,11 +188,11 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               className="btn btn-xs"
                               onClick={async () => {
                                 await api.unbanDomain(prx.id, a.domain_key!);
-                                onToast(`Пауза снята для ${a.domain_key}`);
+                                onToast(t('health.toastUnbanned', { domain: a.domain_key! }));
                                 onRefresh();
                               }}
                             >
-                              <Unlock size={11} /> Разбанить
+                              <Unlock size={11} /> {t('health.unbanBtn')}
                             </button>
                           )}
                           {!a.acknowledged && (
@@ -183,11 +201,11 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               className="btn btn-xs"
                               onClick={async () => {
                                 await api.ackAlert(a.id);
-                                onToast('Уведомление скрыто');
+                                onToast(t('health.toastDismissed'));
                                 onRefresh();
                               }}
                             >
-                              <Check size={11} /> Скрыть
+                              <Check size={11} /> {t('health.dismissBtn')}
                             </button>
                           )}
                         </div>
@@ -202,31 +220,29 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
 
         <section className="surface-card">
           <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Здоровье по доменам</strong>
+            <strong style={{ fontSize: 12.5 }}>{t('health.domainHealthTitle')}</strong>
             <span className="muted" style={{ fontSize: 11.5 }}>
-              Пер-доменная изоляция: бан на одном сайте не мешает работе на остальных
+              {t('health.domainHealthHint')}
             </span>
           </div>
           {domainRows.length === 0 ? (
-            <div className="surface-card-body muted">
-              Пока нет доменной статистики. Запусти Tier 3 чек или подключи L7-телеметрию клиентов.
-            </div>
+            <div className="surface-card-body muted">{t('health.domainHealthEmpty')}</div>
           ) : (
             <table className="data-grid">
               <thead>
                 <tr>
-                  <th>Прокси</th>
-                  <th>Домен</th>
-                  <th>Статус</th>
-                  <th title="Ошибки L4 / HTTP 403 / HTTP 429 / успешные 200">L4 / 403 / 429 / 200</th>
-                  <th>Пинг (EWMA)</th>
-                  <th>Последний код</th>
+                  <th>{t('health.colProxy')}</th>
+                  <th>{t('health.colDomain')}</th>
+                  <th>{t('health.colStatus')}</th>
+                  <th title={t('health.colCountersTitle')}>L4 / 403 / 429 / 200</th>
+                  <th>{t('health.colPingEwma')}</th>
+                  <th>{t('health.colLastCode')}</th>
                   <th style={{ width: 96 }}></th>
                 </tr>
               </thead>
               <tbody>
                 {domainRows.map(({ proxy, health }) => {
-                  const st = domainStateMeta(health);
+                  const st = domainStateMeta(health, locale, t);
                   return (
                     <tr key={`${proxy.id}:${health.domain_key}`} style={{ cursor: 'default' }}>
                       <td>
@@ -234,7 +250,9 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                           {proxy.intel?.country_code && (
                             <CountryFlag code={proxy.intel.country_code} />
                           )}
-                          <span className="mono">{proxy.host}:{proxy.port}</span>
+                          <span className="mono">
+                            {proxy.host}:{proxy.port}
+                          </span>
                         </div>
                       </td>
                       <td className="mono">{health.domain_key}</td>
@@ -249,7 +267,7 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                       </td>
                       <td className="mono">
                         {health.ewma_latency_ms != null
-                          ? `${Math.round(health.ewma_latency_ms)} ms`
+                          ? `${Math.round(health.ewma_latency_ms)} ${t('unit.ms')}`
                           : '—'}
                       </td>
                       <td className="mono muted">{health.last_error_code ?? '—'}</td>
@@ -260,11 +278,11 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                             className="btn btn-xs"
                             onClick={async () => {
                               await api.unbanDomain(proxy.id, health.domain_key);
-                              onToast(`Пауза снята для ${health.domain_key}`);
+                              onToast(t('health.toastUnbanned', { domain: health.domain_key }));
                               onRefresh();
                             }}
                           >
-                            <Unlock size={11} /> Разбанить
+                            <Unlock size={11} /> {t('health.unbanBtn')}
                           </button>
                         )}
                       </td>
@@ -278,24 +296,24 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
 
         <section className="surface-card">
           <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Журнал событий</strong>
+            <strong style={{ fontSize: 12.5 }}>{t('health.activityTitle')}</strong>
           </div>
           <table className="data-grid">
             <thead>
               <tr>
-                <th style={{ width: 160 }}>Время</th>
-                <th style={{ width: 180 }}>Событие</th>
-                <th>Детали</th>
+                <th style={{ width: 168 }}>{t('health.colTime')}</th>
+                <th style={{ width: 180 }}>{t('health.colEvent')}</th>
+                <th>{t('health.colDetail')}</th>
               </tr>
             </thead>
             <tbody>
               {activity.map((ev) => (
                 <tr key={ev.id} style={{ cursor: 'default' }}>
                   <td className="mono muted" style={{ fontSize: 11.5 }}>
-                    {new Date(ev.created_at).toLocaleString()}
+                    {formatDateTime(ev.created_at, locale)}
                   </td>
-                  <td className="mono">{ev.event_type}</td>
-                  <td style={{ whiteSpace: 'normal' }}>{ev.detail}</td>
+                  <td style={{ fontWeight: 500 }}>{localizeEventType(ev.event_type, t)}</td>
+                  <td style={{ whiteSpace: 'normal' }}>{localizeEventDetail(ev, t, tp)}</td>
                 </tr>
               ))}
             </tbody>
@@ -306,37 +324,41 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
   );
 }
 
-function severityLabel(sev: AlertView['severity']): string {
+function severityLabel(sev: AlertView['severity'], t: TranslateFn): string {
   switch (sev) {
     case 'critical':
-      return 'Критично';
+      return t('severity.critical');
     case 'warning':
-      return 'Внимание';
+      return t('severity.warning');
     default:
-      return 'Инфо';
+      return t('severity.info');
   }
 }
 
-function alertKindLabel(kind: string): string {
+function alertKindLabel(kind: string, t: TranslateFn): string {
   switch (kind) {
     case 'domain_banned':
-      return 'Пауза на домене';
+      return t('alertKind.domain_banned');
     case 'payment_required':
-      return 'Оплата (HTTP 402)';
+      return t('alertKind.payment_required');
     case 'expired':
-      return 'Истёк срок';
+      return t('alertKind.expired');
     case 'expiring_soon':
-      return 'Скоро истекает';
+      return t('alertKind.expiring_soon');
     case 'low_balance':
-      return 'Баланс провайдера';
+      return t('alertKind.low_balance');
     case 'domain_collision':
-      return 'Коллизия домена';
+      return t('alertKind.domain_collision');
     default:
       return kind;
   }
 }
 
-function domainStateMeta(h: DomainHealthView): {
+function domainStateMeta(
+  h: DomainHealthView,
+  locale: Locale,
+  t: TranslateFn
+): {
   label: string;
   pillClass: string;
   tooltip: string;
@@ -345,66 +367,31 @@ function domainStateMeta(h: DomainHealthView): {
   switch (h.state as DomainHealthState) {
     case 'healthy':
       return {
-        label: 'Работает',
+        label: t('domainState.healthy'),
         pillClass: 'pill-green',
-        tooltip: `Домен работает без проблем (${stats})`,
+        tooltip: t('health.tooltipHealthy', { stats }),
       };
     case 'degraded':
       return {
-        label: 'Ошибки',
+        label: t('domainState.degraded'),
         pillClass: 'pill-amber',
-        tooltip: `Были ошибки (${stats}), но прокси ещё не на паузе. Станет зелёным после первого 200 OK`,
+        tooltip: t('health.tooltipDegraded', { stats }),
       };
     case 'half_open':
       return {
-        label: 'Проверка',
+        label: t('domainState.half_open'),
         pillClass: 'pill-amber',
-        tooltip: `Временная пауза истекла — домен ждёт первого успешного запроса (200 OK), чтобы снова стать зелёным (${stats})`,
+        tooltip: t('health.tooltipHalfOpen', { stats }),
       };
-    case 'banned':
+    case 'banned': {
+      const until = h.banned_until
+        ? t('health.tooltipBannedUntil', { time: formatTime(h.banned_until, locale) })
+        : '';
       return {
-        label: 'Пауза',
+        label: t('domainState.banned'),
         pillClass: 'pill-red',
-        tooltip: `Прокси временно отключён только для этого домена${
-          h.banned_until ? ` до ${new Date(h.banned_until).toLocaleTimeString()}` : ''
-        } (${stats})`,
+        tooltip: t('health.tooltipBanned', { until, stats }),
       };
+    }
   }
-}
-
-function formatHumanAlert(
-  alert: AlertView,
-  proxy?: ProxyView
-): { title: string; hint: string | null } {
-  // Translate legacy English auto-ban messages cleanly for already-stored DB rows.
-  const legacyBan = alert.message.match(
-    /^Proxy\s+\S+\s+auto-banned on\s+(\S+)\s+after streak=(\d+)\s+\(([^)]+)\)/i
-  );
-  if (legacyBan) {
-    const [, domain, streak, code] = legacyBan;
-    const prettyCode = code.replace(/^http_/, 'HTTP ');
-    return {
-      title: `Получено ${streak}× ${prettyCode} подряд от ${domain} — домен временно поставлен на паузу`,
-      hint: 'Запросы к этому сайту переключены на резервный прокси; все остальные сайты на этом прокси продолжают работать.',
-    };
-  }
-
-  const cleanMsg =
-    proxy && alert.proxy_id
-      ? alert.message.replace(alert.proxy_id, `${proxy.host}:${proxy.port}`)
-      : alert.message;
-
-  if (alert.kind === 'domain_banned') {
-    return {
-      title: cleanMsg,
-      hint: 'Запросы к этому домену переведены на резерв; остальные сайты не затронуты. Пауза снимается автоматически.',
-    };
-  }
-  if (alert.kind === 'payment_required') {
-    return {
-      title: cleanMsg,
-      hint: 'Проверь баланс или статус заказа у провайдера — трафик этого прокси перенаправлен на резерв.',
-    };
-  }
-  return { title: cleanMsg, hint: null };
 }

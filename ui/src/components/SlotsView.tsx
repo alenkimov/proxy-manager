@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { ArrowLeftRight, Copy, FolderPlus, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
+import { localizeApiError } from '../i18n/backend';
+import { useI18n } from '../i18n/context';
 import type { FailoverMode, IsolationMode, ProjectView, ProxyView, SlotView } from '../types';
 import { ModalDialog } from './ModalDialog';
 
@@ -13,6 +15,7 @@ interface Props {
 }
 
 export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Props) {
+  const { t, tp } = useI18n();
   const [projModal, setProjModal] = useState(false);
   const [slug, setSlug] = useState('bot-alpha');
   const [name, setName] = useState('Bot Alpha');
@@ -23,7 +26,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
   const [slotModal, setSlotModal] = useState(false);
   const [slotProject, setSlotProject] = useState(projects[0]?.slug ?? 'default');
   const [extId, setExtId] = useState('tg:789012345');
-  const [slotLabel, setSlotLabel] = useState('TG Sniper #1');
+  const [slotLabel, setSlotLabel] = useState('');
   const [slotTags, setSlotTags] = useState('');
   const [slotDomains, setSlotDomains] = useState('');
   const [isolation, setIsolation] = useState<IsolationMode>('shared_by_domain');
@@ -39,11 +42,11 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
         exclusive_domains: splitList(exclusive),
         default_max_accounts_per_proxy: defaultLimit,
       });
-      onToast(`Проект ${slug} создан`);
+      onToast(t('slots.projectCreatedToast', { slug: slug.trim() }));
       setProjModal(false);
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -60,11 +63,11 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
         failover_mode: failover,
         max_accounts_per_proxy_override: Number.isFinite(ov) && ov > 0 ? ov : null,
       });
-      onToast(`Слот ${res.slot.id} создан`);
+      onToast(t('slots.slotCreatedToast', { id: res.slot.id }));
       setSlotModal(false);
       onRefresh();
     } catch (e) {
-      onToast(`Ошибка: ${(e as Error).message}`);
+      onToast(t('common.error', { message: localizeApiError(e, t) }));
     }
   };
 
@@ -72,14 +75,14 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
     <>
       <header className="command-bar">
         <div className="command-left">
-          <span className="page-title">Слоты и проекты</span>
+          <span className="page-title">{t('slots.title')}</span>
           <span className="muted" style={{ fontSize: 12 }}>
-            {projects.length} проектов · {slots.length} слотов
+            {tp('slots.summaryProjects', projects.length)} · {tp('slots.summarySlots', slots.length)}
           </span>
         </div>
         <div className="command-right">
           <button type="button" className="btn" onClick={() => setProjModal(true)}>
-            <FolderPlus size={13} /> Новый проект
+            <FolderPlus size={13} /> {t('slots.newProjectBtn')}
           </button>
           <button
             type="button"
@@ -89,7 +92,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
               setSlotModal(true);
             }}
           >
-            <Plus size={14} /> Создать слот
+            <Plus size={14} /> {t('slots.createSlotBtn')}
           </button>
         </div>
       </header>
@@ -97,18 +100,18 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
       <div className="scroll-pane">
         <section className="surface-card">
           <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Проекты и правила анти-коллизии</strong>
+            <strong style={{ fontSize: 12.5 }}>{t('slots.projectsTitle')}</strong>
           </div>
           <div style={{ overflowX: 'auto' }}>
             <table className="data-grid">
               <thead>
                 <tr>
-                  <th>Slug</th>
-                  <th>Название</th>
-                  <th>Целевые домены</th>
-                  <th>Эксклюзивные домены</th>
-                  <th>Лимит (1..N)</th>
-                  <th>Слотов</th>
+                  <th>{t('slots.colSlug')}</th>
+                  <th>{t('slots.colName')}</th>
+                  <th>{t('slots.colDeclaredDomains')}</th>
+                  <th>{t('slots.colExclusiveDomains')}</th>
+                  <th>{t('slots.colLimit')}</th>
+                  <th>{t('slots.colSlots')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -119,7 +122,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                     <td>
                       <div className="row-flex">
                         {p.declared_domains.length === 0 ? (
-                          <span className="muted">любые</span>
+                          <span className="muted">{t('common.any')}</span>
                         ) : (
                           p.declared_domains.map((d) => (
                             <span key={d} className="pill">
@@ -153,14 +156,17 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
 
         <section className="surface-card">
           <div className="surface-card-head">
-            <strong style={{ fontSize: 12.5 }}>Матрица слотов аккаунтов</strong>
+            <strong style={{ fontSize: 12.5 }}>{t('slots.slotsTitle')}</strong>
           </div>
           {slots.length === 0 ? (
             <div className="empty-state" style={{ padding: 36 }}>
-              <div>Слотов пока нет</div>
+              <div>{t('slots.emptyTitle')}</div>
               <div style={{ fontSize: 12 }}>
-                Создай слот для <code>tg:100001</code> или <code>acct:44</code> — сервис сам подберёт
-                прокси без коллизий и выдаст локальный URL.
+                {t('slots.emptyDescPrefix')}
+                <code>tg:100001</code>
+                {t('slots.emptyDescOr')}
+                <code>acct:44</code>
+                {t('slots.emptyDescSuffix')}
               </div>
             </div>
           ) : (
@@ -168,12 +174,12 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
               <table className="data-grid">
                 <thead>
                   <tr>
-                    <th>Проект</th>
-                    <th>Идентичность</th>
-                    <th>Primary Прокси</th>
-                    <th>Overrides</th>
-                    <th>Домены / Теги</th>
-                    <th>Подключение</th>
+                    <th>{t('slots.colProject')}</th>
+                    <th>{t('slots.colIdentity')}</th>
+                    <th>{t('slots.colPrimaryProxy')}</th>
+                    <th>{t('slots.colOverrides')}</th>
+                    <th>{t('slots.colDomainsTags')}</th>
+                    <th>{t('slots.colConnect')}</th>
                     <th style={{ width: 76 }}></th>
                   </tr>
                 </thead>
@@ -194,11 +200,11 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                           <>
                             <div>{s.primary_proxy_label ?? s.primary_proxy_id}</div>
                             <div className="mono muted" style={{ fontSize: 11 }}>
-                              {s.primary_exit_ip ?? 'unchecked'}
+                              {s.primary_exit_ip ?? t('common.unchecked')}
                             </div>
                           </>
                         ) : (
-                          <span className="pill pill-red">Нет прокси</span>
+                          <span className="pill pill-red">{t('slots.noProxy')}</span>
                         )}
                       </td>
                       <td>
@@ -226,9 +232,9 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                               +{s.target_domains.length - 2}
                             </span>
                           )}
-                          {s.required_tags.map((t) => (
-                            <span key={t} className="pill pill-blue">
-                              #{t}
+                          {s.required_tags.map((tag) => (
+                            <span key={tag} className="pill pill-blue">
+                              #{tag}
                             </span>
                           ))}
                         </div>
@@ -241,7 +247,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                             title={s.http_proxy_url}
                             onClick={() => {
                               navigator.clipboard.writeText(s.http_proxy_url);
-                              onToast('Скопирован HTTP CONNECT URL (curl_cffi / httpx / reqwest)');
+                              onToast(t('slots.copyHttpToast'));
                             }}
                           >
                             <Copy size={11} /> HTTP
@@ -252,7 +258,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                             title={s.socks5_proxy_url}
                             onClick={() => {
                               navigator.clipboard.writeText(s.socks5_proxy_url);
-                              onToast('Скопирован SOCKS5 URL (kurigram / MTProto)');
+                              onToast(t('slots.copySocksToast'));
                             }}
                           >
                             <Copy size={11} /> SOCKS5
@@ -264,19 +270,22 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                           <button
                             type="button"
                             className="btn-icon"
-                            title="Hot-Swap на лучший резерв"
+                            title={t('slots.hotSwapTitle')}
                             disabled={proxies.length < 2}
                             onClick={async () => {
                               try {
                                 const res = await api.swapSlot(s.id);
                                 onToast(
-                                  `Слот переключён на ${
-                                    res.slot.primary_proxy_label ?? res.slot.primary_proxy_id
-                                  }`
+                                  t('slots.slotSwappedToast', {
+                                    target:
+                                      res.slot.primary_proxy_label ??
+                                      res.slot.primary_proxy_id ??
+                                      '—',
+                                  })
                                 );
                                 onRefresh();
                               } catch (e) {
-                                onToast(`Ошибка: ${(e as Error).message}`);
+                                onToast(t('common.error', { message: localizeApiError(e, t) }));
                               }
                             }}
                           >
@@ -285,10 +294,10 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
                           <button
                             type="button"
                             className="btn-icon"
-                            title="Удалить слот"
+                            title={t('slots.deleteSlotTitle')}
                             onClick={async () => {
                               await api.deleteSlot(s.id);
-                              onToast('Слот удалён');
+                              onToast(t('slots.slotDeletedToast'));
                               onRefresh();
                             }}
                           >
@@ -307,30 +316,30 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
 
       <ModalDialog
         open={projModal}
-        title="Создать проект"
+        title={t('slots.createProjectTitle')}
         onClose={() => setProjModal(false)}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setProjModal(false)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button type="button" className="btn btn-primary" onClick={createProject}>
-              Создать
+              {t('common.create')}
             </button>
           </>
         }
       >
         <div className="form-grid">
           <div className="field">
-            <label>Slug (латиница)</label>
+            <label>{t('slots.slugLabel')}</label>
             <input className="input" value={slug} onChange={(e) => setSlug(e.target.value)} />
           </div>
           <div className="field">
-            <label>Название</label>
+            <label>{t('slots.nameLabel')}</label>
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div className="field">
-            <label>Лимит аккаунтов (1..N)</label>
+            <label>{t('slots.limitLabel')}</label>
             <input
               className="input"
               type="number"
@@ -341,33 +350,33 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
           </div>
         </div>
         <div className="field">
-          <label>Целевые домены проекта</label>
+          <label>{t('slots.declaredDomainsLabel')}</label>
           <input className="input" value={declared} onChange={(e) => setDeclared(e.target.value)} />
         </div>
         <div className="field">
-          <label>Эксклюзивные домены (запрет коллизий между проектами)</label>
+          <label>{t('slots.exclusiveDomainsLabel')}</label>
           <input className="input" value={exclusive} onChange={(e) => setExclusive(e.target.value)} />
         </div>
       </ModalDialog>
 
       <ModalDialog
         open={slotModal}
-        title="Создать слот аккаунта"
+        title={t('slots.createSlotTitle')}
         onClose={() => setSlotModal(false)}
         footer={
           <>
             <button type="button" className="btn" onClick={() => setSlotModal(false)}>
-              Отмена
+              {t('common.cancel')}
             </button>
             <button type="button" className="btn btn-primary" onClick={createSlot}>
-              Выделить слот
+              {t('slots.allocateSlotBtn')}
             </button>
           </>
         }
       >
         <div className="form-grid">
           <div className="field">
-            <label>Проект</label>
+            <label>{t('slots.projectLabel')}</label>
             <select
               className="select"
               value={slotProject}
@@ -381,7 +390,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
             </select>
           </div>
           <div className="field">
-            <label>External Identity ID</label>
+            <label>{t('slots.extIdLabel')}</label>
             <input
               className="input"
               placeholder="tg:100001 / acct:44"
@@ -390,49 +399,50 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
             />
           </div>
           <div className="field">
-            <label>Label (для UI)</label>
+            <label>{t('slots.slotLabelField')}</label>
             <input
               className="input"
+              placeholder={t('slots.slotLabelPlaceholder')}
               value={slotLabel}
               onChange={(e) => setSlotLabel(e.target.value)}
             />
           </div>
           <div className="field">
-            <label>Лимит (override)</label>
+            <label>{t('slots.limitOverrideLabel')}</label>
             <input
               className="input"
               type="number"
               min={1}
-              placeholder="из проекта"
+              placeholder={t('slots.limitOverridePlaceholder')}
               value={limitOverride}
               onChange={(e) => setLimitOverride(e.target.value)}
             />
           </div>
           <div className="field">
-            <label>Изоляция</label>
+            <label>{t('slots.isolationLabel')}</label>
             <select
               className="select"
               value={isolation}
               onChange={(e) => setIsolation(e.target.value as IsolationMode)}
             >
-              <option value="shared_by_domain">shared_by_domain (разные сайты делят IP)</option>
-              <option value="exclusive_proxy">exclusive_proxy (весь прокси только слоту)</option>
+              <option value="shared_by_domain">{t('slots.isolationShared')}</option>
+              <option value="exclusive_proxy">{t('slots.isolationExclusive')}</option>
             </select>
           </div>
           <div className="field">
-            <label>Failover при бане</label>
+            <label>{t('slots.failoverLabel')}</label>
             <select
               className="select"
               value={failover}
               onChange={(e) => setFailover(e.target.value as FailoverMode)}
             >
-              <option value="per_domain">per_domain (override только на домене)</option>
-              <option value="whole_slot">whole_slot (смена primary IP)</option>
+              <option value="per_domain">{t('slots.failoverPerDomain')}</option>
+              <option value="whole_slot">{t('slots.failoverWholeSlot')}</option>
             </select>
           </div>
         </div>
         <div className="field">
-          <label>Требуемые теги</label>
+          <label>{t('slots.requiredTagsLabel')}</label>
           <input
             className="input"
             placeholder="fast-eu"
@@ -441,7 +451,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
           />
         </div>
         <div className="field">
-          <label>Целевые домены (пусто = из проекта)</label>
+          <label>{t('slots.targetDomainsLabel')}</label>
           <input
             className="input"
             placeholder="api.example.com, shop.example.org"

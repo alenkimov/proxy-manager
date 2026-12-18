@@ -27,12 +27,20 @@ export type LineStatus =
   | 'duplicate_db'
   | 'error';
 
+export type LineNote =
+  | { code: 'duplicate_batch'; line: number }
+  | { code: 'duplicate_db' }
+  | { code: 'invalid_protocol'; scheme: string }
+  | { code: 'invalid_host_port' }
+  | { code: 'missing_port' }
+  | { code: 'invalid_port_format' };
+
 export interface ParsedLine {
   lineNumber: number; // 1-based
   raw: string;
   status: LineStatus;
   tokens: HighlightToken[];
-  note?: string;
+  note?: LineNote;
   duplicateOfLine?: number;
 }
 
@@ -117,7 +125,7 @@ export function parseBulkLinesLive(
         status: 'duplicate_batch',
         tokens: res.tokens,
         duplicateOfLine: prevLine,
-        note: `дубль (стр. ${prevLine})`,
+        note: { code: 'duplicate_batch', line: prevLine },
       };
       continue;
     }
@@ -130,7 +138,7 @@ export function parseBulkLinesLive(
         raw,
         status: 'duplicate_db',
         tokens: res.tokens,
-        note: 'уже в базе',
+        note: { code: 'duplicate_db' },
       };
       continue;
     }
@@ -159,7 +167,7 @@ type LineParseOut =
     }
   | {
       ok: false;
-      error: string;
+      error: LineNote;
       tokens: HighlightToken[];
     };
 
@@ -272,7 +280,7 @@ function tokenizeAndParseLine(raw: string, defaultProtocol: ProxyProtocol): Line
       paint(mainStart, mainStart + schemeSep + 3, 'error');
       return {
         ok: false,
-        error: `протокол '${schemeRaw}'`,
+        error: { code: 'invalid_protocol', scheme: schemeRaw },
         tokens: collapseTokens(raw, kinds),
       };
     }
@@ -331,7 +339,7 @@ function tokenizeAndParseLine(raw: string, defaultProtocol: ProxyProtocol): Line
     paint(bodyStart, bodyEnd, 'error');
     return {
       ok: false,
-      error: 'неверный host:port',
+      error: { code: 'invalid_host_port' },
       tokens: collapseTokens(raw, kinds),
     };
   }
@@ -382,7 +390,9 @@ function tokenizeAndParseLine(raw: string, defaultProtocol: ProxyProtocol): Line
   }
 
   paint(bodyStart, bodyEnd, 'error');
-  const reason = !body.includes(':') ? 'нет :port' : 'неверный порт / формат';
+  const reason: LineNote = !body.includes(':')
+    ? { code: 'missing_port' }
+    : { code: 'invalid_port_format' };
   return {
     ok: false,
     error: reason,

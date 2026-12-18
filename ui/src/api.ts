@@ -1,3 +1,4 @@
+import { ApiClientError } from './i18n/backend';
 import type {
   AlertView,
   CheckTier,
@@ -23,7 +24,14 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    throw new ApiClientError(data?.error || `HTTP ${res.status}`, {
+      code: typeof data?.error_code === 'string' ? data.error_code : undefined,
+      params:
+        data?.error_params && typeof data.error_params === 'object'
+          ? (data.error_params as Record<string, unknown>)
+          : undefined,
+      status: res.status,
+    });
   }
   return data as T;
 }
@@ -177,4 +185,12 @@ export const api = {
       `/providers/${encodeURIComponent(providerId)}/shardx/orders/${orderId}/renew`,
       { method: 'POST' }
     ),
+
+  // App Settings (locale sync with Windows tray)
+  getLocale: () => apiFetch<{ locale: 'en' | 'ru' }>('/settings/locale'),
+  setLocale: (locale: 'en' | 'ru') =>
+    apiFetch<{ locale: 'en' | 'ru' }>('/settings/locale', {
+      method: 'PUT',
+      body: JSON.stringify({ locale }),
+    }),
 };

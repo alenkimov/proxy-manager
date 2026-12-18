@@ -1,3 +1,4 @@
+use crate::tray_i18n::TrayLocale;
 use arc_swap::ArcSwap;
 use chrono::{Duration, Utc};
 use dashmap::DashSet;
@@ -10,7 +11,7 @@ use pm_dataplane::{ActiveTunnelRegistry, DataPlaneEvent, DataPlaneMetrics};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -20,7 +21,14 @@ use tracing::{info, warn};
 pub enum SseMessage {
     CheckProgress(ProxyCheckProgress),
     SnapshotUpdated { version: u64 },
-    AlertCreated { kind: String, message: String },
+    AlertCreated {
+        kind: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_params: Option<serde_json::Value>,
+    },
     DataChanged { resource: String },
 }
 
@@ -38,10 +46,18 @@ pub struct AppState {
     pub allow_private_rotation: bool,
     pub ui_url: String,
     pub proxy_bind_display: String,
+    pub locale: Arc<AtomicU8>,
     pub shutdown: CancellationToken,
 }
 
 impl AppState {
+    pub fn current_locale(&self) -> TrayLocale {
+        TrayLocale::from_u8(self.locale.load(Ordering::Relaxed))
+    }
+
+    pub fn set_locale(&self, locale: TrayLocale) {
+        self.locale.store(locale as u8, Ordering::Relaxed);
+    }
     pub async fn reload_snapshot(&self) -> anyhow::Result<u64> {
         let ver = self.snapshot_ver.fetch_add(1, Ordering::SeqCst) + 1;
         let compiled = self.store.compile_routing_snapshot(ver).await?;
@@ -214,19 +230,28 @@ impl AppState {
         {
             let bal_usd = (cached.wallet_balance_cents as f64) / 100.0;
             let need_usd = (cached.due_72h_auto_renewal_cents as f64) / 100.0;
+            let bal_str = format!("{bal_usd:.2}");
+            let need_str = format!("{need_usd:.2}");
             let msg = format!(
-                "ShardX ({}): баланс ${:.2} меньше ближайших списаний за 72ч (${:.2})",
-                cached.email, bal_usd, need_usd
+                "ShardX ({}): balance ${} is below upcoming 72h renewals (${})",
+                cached.email, bal_str, need_str
             );
+            let params = serde_json::json!({
+                "email": cached.email,
+                "balance": bal_str,
+                "required": need_str,
+            });
             if let Ok((_, true)) = self
                 .store
-                .create_alert_dedup(
+                .create_alert_dedup_i18n(
                     "low_balance",
                     AlertSeverity::Warning,
                     None,
                     None,
                     Some("shardx"),
                     &msg,
+                    Some("alert.low_balance_shardx"),
+                    Some(&params),
                     24,
                 )
                 .await
@@ -234,6 +259,8 @@ impl AppState {
                 let _ = self.sse_tx.send(SseMessage::AlertCreated {
                     kind: "low_balance".to_string(),
                     message: msg,
+                    message_code: Some("alert.low_balance_shardx".to_string()),
+                    message_params: Some(params),
                 });
             }
         } else {
@@ -332,15 +359,22 @@ impl AppState {
                             "Runtime domain collision detected: slot {:?} accessed exclusive domain '{}' on shared proxy {}",
                             slot_id, domain_key, proxy_id
                         );
+                        let params = serde_json::json!({
+                            "slot_id": slot_id.clone().unwrap_or_default(),
+                            "domain": domain_key,
+                            "proxy": proxy_id,
+                        });
                         if let Ok((_, true)) = state_ev
                             .store
-                            .create_alert_dedup(
+                            .create_alert_dedup_i18n(
                                 "domain_collision",
                                 AlertSeverity::Warning,
                                 Some(&proxy_id),
                                 slot_id.as_deref(),
                                 Some(&domain_key),
                                 &msg,
+                                Some("alert.domain_collision"),
+                                Some(&params),
                                 24,
                             )
                             .await
@@ -348,6 +382,8 @@ impl AppState {
                             let _ = state_ev.sse_tx.send(SseMessage::AlertCreated {
                                 kind: "domain_collision".to_string(),
                                 message: msg,
+                                message_code: Some("alert.domain_collision".to_string()),
+                                message_params: Some(params),
                             });
                         }
                     }

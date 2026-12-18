@@ -1,12 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Copy, Hash, Layers, Server, Settings, Terminal } from 'lucide-react';
+import {
+  Activity,
+  Copy,
+  Database,
+  Hash,
+  Layers,
+  Server,
+  Settings,
+  Terminal,
+} from 'lucide-react';
 import { api } from './api';
 import { HealthAlertsView } from './components/HealthAlertsView';
 import { IntegrationView } from './components/IntegrationView';
 import { PrismLogo } from './components/PrismLogo';
+import { ProvidersView } from './components/ProvidersView';
 import { ProxiesView } from './components/ProxiesView';
 import { SettingsView } from './components/SettingsView';
 import { SlotsView } from './components/SlotsView';
+import { localizeAlert, localizeApiError } from './i18n/backend';
+import { useI18n } from './i18n/context';
+import { formatBytes } from './i18n/format';
 import type {
   AlertView,
   CheckProgressEvent,
@@ -18,14 +31,15 @@ import type {
   SummaryResponse,
 } from './types';
 
-type Tab = 'proxies' | 'slots' | 'health' | 'integration' | 'settings';
+type Tab = 'proxies' | 'slots' | 'health' | 'integration' | 'providers' | 'settings';
 
 const TAB_TO_PATH: Record<Tab, string> = {
   proxies: '/proxies',
   slots: '/slots',
   health: '/health',
   integration: '/integration',
-  settings: '/providers',
+  providers: '/providers',
+  settings: '/settings',
 };
 
 function parseRouteFromLocation(): { tab: Tab; tag: string | null } {
@@ -41,6 +55,7 @@ function parseRouteFromLocation(): { tab: Tab; tag: string | null } {
     case '/integration':
       return { tab: 'integration', tag: null };
     case '/providers':
+      return { tab: 'providers', tag: null };
     case '/settings':
       return { tab: 'settings', tag: null };
     case '/proxies':
@@ -51,6 +66,10 @@ function parseRouteFromLocation(): { tab: Tab; tag: string | null } {
 }
 
 export function App() {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const initialRoute = useMemo(() => parseRouteFromLocation(), []);
   const [tab, setTab] = useState<Tab>(initialRoute.tab);
   const [activeTag, setActiveTag] = useState<string | null>(initialRoute.tag);
@@ -78,7 +97,7 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Global tab navigation shortcuts: Alt+1 .. Alt+5
+  // Global tab navigation shortcuts: Alt+1 .. Alt+6
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -87,7 +106,8 @@ export function App() {
         '2': 'slots',
         '3': 'health',
         '4': 'integration',
-        '5': 'settings',
+        '5': 'providers',
+        '6': 'settings',
       };
       const target = map[e.key];
       if (target) {
@@ -98,6 +118,7 @@ export function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [navigate]);
+
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [proxies, setProxies] = useState<ProxyView[]>([]);
   const [projects, setProjects] = useState<ProjectView[]>([]);
@@ -118,10 +139,11 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3500);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(timer);
   }, [toast]);
 
+  // Uses tRef so switching language never re-fetches or drops SSE connections.
   const refreshAll = useCallback(async () => {
     try {
       const [sum, prx, prj, prov, sl, al, act] = await Promise.all([
@@ -141,7 +163,8 @@ export function App() {
       setAlerts(al.alerts);
       setActivity(act.events);
     } catch (e) {
-      showToast(`Нет связи с сервером: ${(e as Error).message}`);
+      const tr = tRef.current;
+      showToast(tr('nav.serverUnreachable', { message: localizeApiError(e, tr) }));
     }
   }, [showToast]);
 
@@ -198,7 +221,17 @@ export function App() {
           if (reloadTimer) clearTimeout(reloadTimer);
           reloadTimer = setTimeout(refreshAll, 250);
         } else if (msg.type === 'alert_created') {
-          showToast(`Алерт: ${msg.message}`);
+          const tr = tRef.current;
+          const localized = localizeAlert(
+            {
+              kind: msg.kind ?? '',
+              message: msg.message ?? '',
+              message_code: msg.message_code,
+              message_params: msg.message_params,
+            },
+            tr
+          );
+          showToast(tr('nav.alertToast', { message: localized.title }));
           refreshAll();
         }
       } catch {
@@ -216,8 +249,8 @@ export function App() {
   const tagCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const p of proxies) {
-      for (const t of p.tags) {
-        map.set(t, (map.get(t) ?? 0) + 1);
+      for (const tag of p.tags) {
+        map.set(tag, (map.get(tag) ?? 0) + 1);
       }
     }
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
@@ -234,7 +267,6 @@ export function App() {
 
   return (
     <div className="workspace">
-      {/* Left Navigation Sidebar (Antigravity / ShardBrowser style) */}
       <aside className="sidebar">
         <div className="sidebar-brand">
           <PrismLogo size={22} />
@@ -242,14 +274,14 @@ export function App() {
           <span className="sidebar-brand-ver mono">v0.1</span>
         </div>
 
-        <nav className="sidebar-section" aria-label="Основная навигация">
+        <nav className="sidebar-section" aria-label={t('nav.ariaLabel')}>
           <button
             type="button"
             className={`nav-item ${tab === 'proxies' && !activeTag ? 'active' : ''}`}
             onClick={() => navigate('proxies', null)}
           >
             <Server size={15} />
-            <span>Прокси</span>
+            <span>{t('nav.proxies')}</span>
             <span className="nav-count">{s?.total_proxies ?? 0}</span>
           </button>
           <button
@@ -258,7 +290,7 @@ export function App() {
             onClick={() => navigate('slots')}
           >
             <Layers size={15} />
-            <span>Слоты и проекты</span>
+            <span>{t('nav.slots')}</span>
             <span className="nav-count">{s?.total_slots ?? 0}</span>
           </button>
           <button
@@ -267,7 +299,7 @@ export function App() {
             onClick={() => navigate('health')}
           >
             <Activity size={15} />
-            <span>Здоровье</span>
+            <span>{t('nav.health')}</span>
             {unacked > 0 ? (
               <span className="nav-alert-pill">{unacked}</span>
             ) : (
@@ -280,7 +312,16 @@ export function App() {
             onClick={() => navigate('integration')}
           >
             <Terminal size={15} />
-            <span>Интеграция</span>
+            <span>{t('nav.integration')}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'providers' ? 'active' : ''}`}
+            onClick={() => navigate('providers')}
+          >
+            <Database size={15} />
+            <span>{t('nav.providers')}</span>
+            {providers.length > 0 && <span className="nav-count">{providers.length}</span>}
           </button>
           <button
             type="button"
@@ -288,15 +329,13 @@ export function App() {
             onClick={() => navigate('settings')}
           >
             <Settings size={15} />
-            <span>Провайдеры и базы</span>
-            {providers.length > 0 && <span className="nav-count">{providers.length}</span>}
+            <span>{t('nav.settings')}</span>
           </button>
         </nav>
 
-        {/* Quick Tag Views right in sidebar (Linear / ShardBrowser pattern) */}
         {tagCounts.length > 0 && (
           <div className="sidebar-tags">
-            <div className="sidebar-label">Теги пулов</div>
+            <div className="sidebar-label">{t('nav.poolTags')}</div>
             {tagCounts.map(([tag, count]) => (
               <button
                 key={tag}
@@ -312,16 +351,15 @@ export function App() {
           </div>
         )}
 
-        {/* Live Data Plane Footer (replaces 6 noisy KPI cards!) */}
         <div className="sidebar-footer">
           <button
             type="button"
             className="dp-status-btn mono"
-            title="Скопировать адрес Data Plane"
+            title={t('nav.copyDataPlaneTitle')}
             onClick={() => {
               const addr = summary?.proxy_bind ?? '127.0.0.1:1080';
               navigator.clipboard.writeText(addr);
-              showToast(`Скопировано: ${addr}`);
+              showToast(t('nav.copiedAddress', { addr }));
             }}
           >
             <span className={`dot ${dpDot}`} />
@@ -332,22 +370,24 @@ export function App() {
           </button>
           <div className="sidebar-metrics mono">
             <span>
-              Live <strong>{s?.active_proxies ?? 0}/{s?.total_proxies ?? 0}</strong>
+              {t('nav.metricLive')} <strong>{s?.active_proxies ?? 0}/{s?.total_proxies ?? 0}</strong>
             </span>
             <span>
-              Tunnels <strong>{s?.active_tunnels ?? 0}</strong>
+              {t('nav.metricTunnels')} <strong>{s?.active_tunnels ?? 0}</strong>
             </span>
             <span>
-              Failovers <strong>{s?.preflight_failovers_total ?? 0}</strong>
+              {t('nav.metricFailovers')} <strong>{s?.preflight_failovers_total ?? 0}</strong>
             </span>
             <span>
-              Traffic <strong>{formatBytes((s?.bytes_in_total ?? 0) + (s?.bytes_out_total ?? 0))}</strong>
+              {t('nav.metricTraffic')}{' '}
+              <strong>
+                {formatBytes((s?.bytes_in_total ?? 0) + (s?.bytes_out_total ?? 0), t)}
+              </strong>
             </span>
           </div>
         </div>
       </aside>
 
-      {/* Main Content Workspace */}
       <main className="main-area">
         {tab === 'proxies' && (
           <ProxiesView
@@ -388,14 +428,15 @@ export function App() {
         {tab === 'integration' && (
           <IntegrationView summary={summary} onToast={showToast} />
         )}
-        {tab === 'settings' && (
-          <SettingsView
+        {tab === 'providers' && (
+          <ProvidersView
             summary={summary}
             providers={providers}
             onRefresh={refreshAll}
             onToast={showToast}
           />
         )}
+        {tab === 'settings' && <SettingsView onToast={showToast} />}
       </main>
 
       {toast && (
@@ -405,11 +446,4 @@ export function App() {
       )}
     </div>
   );
-}
-
-function formatBytes(b: number): string {
-  if (b < 1024) return `${b}B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)}K`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)}M`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)}G`;
 }

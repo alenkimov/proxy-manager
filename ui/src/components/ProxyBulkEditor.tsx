@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import { Sparkles } from 'lucide-react';
+import { useI18n } from '../i18n/context';
 import type { ProxyProtocol } from '../types';
-import { parseBulkLinesLive, type BulkParseSummary } from '../utils/proxyParser';
+import { parseBulkLinesLive, type BulkParseSummary, type LineNote } from '../utils/proxyParser';
 
 const LINE_HEIGHT = 22;
 const VIEWPORT_BUFFER = 12;
@@ -20,6 +21,7 @@ const SAMPLE_PLACEHOLDER = [
 ].join('\n');
 
 export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Props) {
+  const { t, tp } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
@@ -70,6 +72,23 @@ export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Pr
   const activeLines = isEmpty ? placeholderParsed.lines : parsed.lines;
   const visibleSlice = activeLines.slice(startIndex, endIndex);
 
+  const formatNote = (note: LineNote): string => {
+    switch (note.code) {
+      case 'duplicate_batch':
+        return t('bulkEditor.noteDuplicateBatch', { line: note.line });
+      case 'duplicate_db':
+        return t('bulkEditor.noteDuplicateDb');
+      case 'invalid_protocol':
+        return t('bulkEditor.noteInvalidProtocol', { scheme: note.scheme });
+      case 'invalid_host_port':
+        return t('bulkEditor.noteInvalidHostPort');
+      case 'missing_port':
+        return t('bulkEditor.noteMissingPort');
+      case 'invalid_port_format':
+        return t('bulkEditor.noteInvalidPortFormat');
+    }
+  };
+
   return (
     <div className="pe-root">
       <div className="pe-frame">
@@ -112,7 +131,9 @@ export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Pr
                           ))}
                     </span>
                     {!isEmpty && line.note && (
-                      <span className={`pe-inline-note pe-note-${line.status}`}>{line.note}</span>
+                      <span className={`pe-inline-note pe-note-${line.status}`}>
+                        {formatNote(line.note)}
+                      </span>
                     )}
                   </div>
                 ))}
@@ -123,7 +144,7 @@ export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Pr
           <textarea
             ref={textareaRef}
             className="pe-textarea mono"
-            aria-label="Список прокси"
+            aria-label={t('bulkEditor.ariaLabel')}
             autoFocus
             spellCheck={false}
             autoCorrect="off"
@@ -141,18 +162,18 @@ export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Pr
         <div className="pe-counts mono">
           <span className="pe-stat">
             <span className="dot dot-green" />
-            <span>{parsed.validCount} готово</span>
+            <span>{t('bulkEditor.validCount', { count: parsed.validCount })}</span>
           </span>
           {parsed.duplicateCount > 0 && (
             <span className="pe-stat" style={{ color: 'var(--amber)' }}>
               <span className="dot dot-amber" />
-              <span>{parsed.duplicateCount} дубл.</span>
+              <span>{tp('bulkEditor.duplicateCount', parsed.duplicateCount)}</span>
             </span>
           )}
           {parsed.errorCount > 0 && (
             <span className="pe-stat" style={{ color: 'var(--red)' }}>
               <span className="dot dot-red" />
-              <span>{parsed.errorCount} ошиб.</span>
+              <span>{tp('bulkEditor.errorCount', parsed.errorCount)}</span>
             </span>
           )}
         </div>
@@ -160,7 +181,7 @@ export function ProxyBulkEditor({ value, onChange, defaultProtocol, parsed }: Pr
         <div className="pe-status-right">
           {parsed.duplicateCount + parsed.errorCount > 0 ? (
             <button type="button" className="btn btn-xs" onClick={handleClean}>
-              <Sparkles size={11} /> Убрать дубли и ошибки
+              <Sparkles size={11} /> {t('bulkEditor.cleanBtn')}
             </button>
           ) : (
             <div className="pe-legend mono" aria-hidden="true">

@@ -1018,7 +1018,44 @@ impl Store {
         message: &str,
     ) -> Result<String> {
         let (id, _) = self
-            .create_alert_dedup(kind, severity, proxy_id, slot_id, domain_key, message, 24)
+            .create_alert_dedup_i18n(
+                kind,
+                severity,
+                proxy_id,
+                slot_id,
+                domain_key,
+                message,
+                None,
+                None,
+                24,
+            )
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn create_alert_i18n(
+        &self,
+        kind: &str,
+        severity: AlertSeverity,
+        proxy_id: Option<&str>,
+        slot_id: Option<&str>,
+        domain_key: Option<&str>,
+        message: &str,
+        message_code: &str,
+        message_params: serde_json::Value,
+    ) -> Result<String> {
+        let (id, _) = self
+            .create_alert_dedup_i18n(
+                kind,
+                severity,
+                proxy_id,
+                slot_id,
+                domain_key,
+                message,
+                Some(message_code),
+                Some(&message_params),
+                24,
+            )
             .await?;
         Ok(id)
     }
@@ -1038,6 +1075,34 @@ impl Store {
         message: &str,
         snooze_hours: i64,
     ) -> Result<(String, bool)> {
+        self.create_alert_dedup_i18n(
+            kind,
+            severity,
+            proxy_id,
+            slot_id,
+            domain_key,
+            message,
+            None,
+            None,
+            snooze_hours,
+        )
+        .await
+    }
+
+    pub async fn create_alert_dedup_i18n(
+        &self,
+        kind: &str,
+        severity: AlertSeverity,
+        proxy_id: Option<&str>,
+        slot_id: Option<&str>,
+        domain_key: Option<&str>,
+        message: &str,
+        message_code: Option<&str>,
+        message_params: Option<&serde_json::Value>,
+        snooze_hours: i64,
+    ) -> Result<(String, bool)> {
+        let params_json = message_params.and_then(|v| serde_json::to_string(v).ok());
+
         // 1. Deduplicate against active unacknowledged alert.
         let existing_open: Option<(String,)> = sqlx::query_as(
             r#"SELECT id FROM alerts
@@ -1055,12 +1120,16 @@ impl Store {
         .await?;
 
         if let Some((id,)) = existing_open {
-            sqlx::query("UPDATE alerts SET message = ?, severity = ? WHERE id = ?")
-                .bind(message)
-                .bind(severity.as_str())
-                .bind(&id)
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE alerts SET message = ?, severity = ?, message_code = ?, message_params_json = ? WHERE id = ?",
+            )
+            .bind(message)
+            .bind(severity.as_str())
+            .bind(message_code)
+            .bind(params_json.as_deref())
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
             return Ok((id, false));
         }
 
@@ -1094,8 +1163,8 @@ impl Store {
 
         let id = format!("alt_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
         sqlx::query(
-            r#"INSERT INTO alerts (id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)"#,
+            r#"INSERT INTO alerts (id, kind, severity, proxy_id, slot_id, domain_key, message, message_code, message_params_json, acknowledged, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"#,
         )
         .bind(&id)
         .bind(kind)
@@ -1104,6 +1173,8 @@ impl Store {
         .bind(slot_id)
         .bind(domain_key)
         .bind(message)
+        .bind(message_code)
+        .bind(params_json.as_deref())
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -1130,25 +1201,57 @@ impl Store {
 
     pub async fn list_alerts(&self, only_unacked: bool) -> Result<Vec<AlertView>> {
         let query = if only_unacked {
-            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 200"
+            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, message_code, message_params_json, acknowledged, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 200"
         } else {
-            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, acknowledged, created_at FROM alerts ORDER BY acknowledged ASC, created_at DESC LIMIT 200"
+            "SELECT id, kind, severity, proxy_id, slot_id, domain_key, message, message_code, message_params_json, acknowledged, created_at FROM alerts ORDER BY acknowledged ASC, created_at DESC LIMIT 200"
         };
         let rows = sqlx::query(query).fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
-            .map(|r| AlertView {
-                id: r.get("id"),
-                kind: r.get("kind"),
-                severity: AlertSeverity::from_db(r.get::<String, _>("severity").as_str()),
-                proxy_id: r.get("proxy_id"),
-                slot_id: r.get("slot_id"),
-                domain_key: r.get("domain_key"),
-                message: r.get("message"),
-                acknowledged: r.get::<i64, _>("acknowledged") != 0,
-                created_at: parse_dt(r.get("created_at")),
+            .map(|r| {
+                let params_raw: Option<String> = r.get("message_params_json");
+                let message_params = params_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                AlertView {
+                    id: r.get("id"),
+                    kind: r.get("kind"),
+                    severity: AlertSeverity::from_db(r.get::<String, _>("severity").as_str()),
+                    proxy_id: r.get("proxy_id"),
+                    slot_id: r.get("slot_id"),
+                    domain_key: r.get("domain_key"),
+                    message: r.get("message"),
+                    message_code: r.get("message_code"),
+                    message_params,
+                    acknowledged: r.get::<i64, _>("acknowledged") != 0,
+                    created_at: parse_dt(r.get("created_at")),
+                }
             })
             .collect())
+    }
+
+    pub async fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM app_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(v,)| v))
+    }
+
+    pub async fn set_app_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            r#"INSERT INTO app_settings (key, value, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET
+                   value = excluded.value,
+                   updated_at = excluded.updated_at"#,
+        )
+        .bind(key)
+        .bind(value)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn acknowledge_alert(&self, alert_id: &str) -> Result<bool> {
@@ -1782,16 +1885,19 @@ impl Store {
                     .await?;
                 expired += 1;
                 if *slot_counts.get(&pid).unwrap_or(&0) > 0 {
-                    self.create_alert(
+                    let proxy_addr = format!("{host}:{port}");
+                    self.create_alert_i18n(
                         "expired",
                         AlertSeverity::Critical,
                         Some(&pid),
                         None,
                         None,
                         &format!(
-                            "Provider proxy '{}' ({}:{}) is no longer active at provider — swap bound slots",
-                            label, host, port
+                            "Provider proxy '{}' ({}) is no longer active at provider — swap bound slots",
+                            label, proxy_addr
                         ),
+                        "alert.provider_proxy_inactive",
+                        serde_json::json!({ "label": label, "proxy": proxy_addr }),
                     )
                     .await?;
                 }
@@ -2043,5 +2149,60 @@ mod tests {
         assert_eq!(store.list_alerts(true).await.unwrap().len(), 1);
         store.resolve_alerts_by_kind("low_balance", Some("shardx")).await.unwrap();
         assert_eq!(store.list_alerts(true).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn alert_i18n_metadata_updates_in_place_and_app_settings_persist() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([11u8; 32]))
+            .await
+            .unwrap();
+
+        let (id1, created1) = store
+            .create_alert_dedup_i18n(
+                "low_balance",
+                AlertSeverity::Warning,
+                None,
+                None,
+                Some("shardx"),
+                "ShardX (a@b.com): balance $1.00 is below upcoming 72h renewals ($5.00)",
+                Some("alert.low_balance_shardx"),
+                Some(&serde_json::json!({ "email": "a@b.com", "balance": "1.00", "required": "5.00" })),
+                24,
+            )
+            .await
+            .unwrap();
+        assert!(created1);
+
+        let (id2, created2) = store
+            .create_alert_dedup_i18n(
+                "low_balance",
+                AlertSeverity::Critical,
+                None,
+                None,
+                Some("shardx"),
+                "ShardX (a@b.com): balance $0.50 is below upcoming 72h renewals ($5.00)",
+                Some("alert.low_balance_shardx"),
+                Some(&serde_json::json!({ "email": "a@b.com", "balance": "0.50", "required": "5.00" })),
+                24,
+            )
+            .await
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(id1, id2);
+
+        let alerts = store.list_alerts(true).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, AlertSeverity::Critical);
+        assert_eq!(alerts[0].message_code.as_deref(), Some("alert.low_balance_shardx"));
+        assert_eq!(
+            alerts[0].message_params.as_ref().and_then(|v| v.get("balance")).and_then(|v| v.as_str()),
+            Some("0.50")
+        );
+
+        assert_eq!(store.get_app_setting("locale").await.unwrap(), None);
+        store.set_app_setting("locale", "ru").await.unwrap();
+        assert_eq!(store.get_app_setting("locale").await.unwrap().as_deref(), Some("ru"));
+        store.set_app_setting("locale", "en").await.unwrap();
+        assert_eq!(store.get_app_setting("locale").await.unwrap().as_deref(), Some("en"));
     }
 }

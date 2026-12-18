@@ -2,6 +2,7 @@
 pub mod platform {
     use crate::icon::{TrayBadge, render_prism_rgba};
     use crate::state::AppState;
+    use crate::tray_i18n::{format_status_line, strings};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
@@ -23,17 +24,19 @@ pub mod platform {
 
     pub fn run_tray_loop(state: AppState, cp_handle: Handle, shutdown: CancellationToken) {
         let ui_url = state.ui_url.clone();
+        let mut active_locale = state.current_locale();
+        let tr = strings(active_locale);
         let menu = Menu::new();
-        let item_open = MenuItem::new("Open Web UI", true, None);
+        let item_open = MenuItem::new(tr.open_ui, true, None);
         let item_status = MenuItem::new(
-            format!("Proxy: {}", state.proxy_bind_display),
+            format!("{}: {}", tr.proxy_prefix, state.proxy_bind_display),
             false,
             None,
         );
-        let item_check = MenuItem::new("Check All Proxies", true, None);
+        let item_check = MenuItem::new(tr.check_all, true, None);
         let item_autostart =
-            CheckMenuItem::new("Start with Windows", true, is_autostart_enabled(), None);
-        let item_quit = MenuItem::new("Quit proxy-manager", true, None);
+            CheckMenuItem::new(tr.autostart, true, is_autostart_enabled(), None);
+        let item_quit = MenuItem::new(tr.quit, true, None);
 
         let _ = menu.append(&item_open);
         let _ = menu.append(&item_status);
@@ -122,12 +125,26 @@ pub mod platform {
                 }
             }
 
-            if last_refresh.elapsed() >= Duration::from_secs(5) {
+            let mut force_status_refresh = false;
+            let desired_locale = state.current_locale();
+            if desired_locale != active_locale {
+                active_locale = desired_locale;
+                let tr = strings(active_locale);
+                item_open.set_text(tr.open_ui);
+                item_check.set_text(tr.check_all);
+                item_autostart.set_text(tr.autostart);
+                item_quit.set_text(tr.quit);
+                force_status_refresh = true;
+            }
+
+            if force_status_refresh || last_refresh.elapsed() >= Duration::from_secs(5) {
                 last_refresh = Instant::now();
                 if let Ok(sum) = cp_handle.block_on(state.compute_summary()) {
-                    let label = format!(
-                        "Active: {} | Degraded: {} | Tunnels: {}",
-                        sum.active_proxies, sum.degraded_proxies, sum.active_tunnels
+                    let label = format_status_line(
+                        active_locale,
+                        sum.active_proxies,
+                        sum.degraded_proxies,
+                        sum.active_tunnels,
                     );
                     item_status.set_text(&label);
                     let _ = tray.set_tooltip(Some(format!("proxy-manager — {}", label)));

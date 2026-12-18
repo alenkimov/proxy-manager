@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { useI18n } from '../i18n/context';
 
 interface ModalDialogProps {
   open: boolean;
@@ -10,6 +11,7 @@ interface ModalDialogProps {
 }
 
 export function ModalDialog({ open, title, onClose, footer, children }: ModalDialogProps) {
+  const { t } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -58,7 +60,12 @@ export function ModalDialog({ open, title, onClose, footer, children }: ModalDia
     >
       <div className="dialog-header">
         <h1 id={titleId}>{title}</h1>
-        <button type="button" className="btn-icon" aria-label="Close dialog" onClick={onClose}>
+        <button
+          type="button"
+          className="btn-icon"
+          aria-label={t('common.closeDialog')}
+          onClick={onClose}
+        >
           <X size={16} />
         </button>
       </div>
