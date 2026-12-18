@@ -81,6 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/slots/{id}/lease", post(lease_slot_direct))
         .route("/telemetry/events", post(ingest_telemetry))
         .route("/alerts", get(list_alerts))
+        .route("/alerts/ack-all", post(ack_all_alerts))
         .route("/alerts/{id}/ack", post(ack_alert))
         .route("/feeds/status", get(get_feeds_status))
         .route("/feeds/refresh", post(refresh_feeds));
@@ -634,6 +635,12 @@ async fn ack_alert(
     let ok = state.store.acknowledge_alert(&id).await?;
     state.notify_change("alerts");
     Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+async fn ack_all_alerts(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let count = state.store.acknowledge_all_alerts().await?;
+    state.notify_change("alerts");
+    Ok(Json(serde_json::json!({ "ok": true, "acknowledged": count })))
 }
 
 async fn get_feeds_status(State(state): State<AppState>) -> Json<serde_json::Value> {

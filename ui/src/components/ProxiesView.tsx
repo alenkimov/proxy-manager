@@ -1741,10 +1741,23 @@ export function ProxiesView({
                                             className={`pill ${
                                               d.state === 'banned' ? 'pill-red' : 'pill-amber'
                                             }`}
+                                            title={formatDomainPillTooltip(d)}
                                           >
                                             {d.domain_key}
                                           </span>
                                         ))}
+                                        {badDomains.length > 2 && (
+                                          <span
+                                            className="muted mono"
+                                            style={{ fontSize: 10.5 }}
+                                            title={badDomains
+                                              .slice(2)
+                                              .map((d) => formatDomainPillTooltip(d))
+                                              .join('\n')}
+                                          >
+                                            +{badDomains.length - 2}
+                                          </span>
+                                        )}
                                       </div>
                                     )}
                                   </td>
@@ -2928,8 +2941,15 @@ function ProxyInspectorDrawer({
                       Разбанить
                     </button>
                   ) : (
-                    <span className={`pill ${d.state === 'healthy' ? 'pill-green' : 'pill-amber'}`}>
-                      {d.state}
+                    <span
+                      className={`pill ${d.state === 'healthy' ? 'pill-green' : 'pill-amber'}`}
+                      title={formatDomainPillTooltip(d)}
+                    >
+                      {d.state === 'healthy'
+                        ? 'Работает'
+                        : d.state === 'half_open'
+                        ? 'Проверка'
+                        : 'Ошибки'}
                     </span>
                   )}
                 </div>
@@ -3134,6 +3154,23 @@ function sortLabel(s: { key: SortKey; dir: SortDir } | null): string {
     case 'expires':
       return `Срок ${arrow}`;
   }
+}
+
+function formatDomainPillTooltip(d: ProxyView['domain_health'][number]): string {
+  const stats = `403: ${d.l7_403_1h}, 429: ${d.l7_429_1h}, L4: ${d.l4_errors_1h}, 200: ${d.l7_200_1h}`;
+  if (d.state === 'banned') {
+    const until = d.banned_until
+      ? ` до ${new Date(d.banned_until).toLocaleTimeString()}`
+      : '';
+    return `${d.domain_key} — пауза (бан)${until}. Остальные домены работают (${stats})`;
+  }
+  if (d.state === 'half_open') {
+    return `${d.domain_key} — 15-мин пауза истекла, ждёт первого успешного 200 OK (${stats})`;
+  }
+  if (d.state === 'degraded') {
+    return `${d.domain_key} — были ошибки (${stats}), но ещё не в бане. Исчезнет после первого 200 OK`;
+  }
+  return `${d.domain_key} — работает (${stats})`;
 }
 
 function tierShortLabel(t: CheckTier): string {

@@ -39,13 +39,24 @@ impl Store {
                 Some(reason),
             )
             .await?;
+            let proxy_name = self
+                .get_proxy_view(proxy_id)
+                .await?
+                .map(|p| format!("{}:{}", p.host, p.port))
+                .unwrap_or_else(|| proxy_id.to_string());
+            let ttl_note = ttl_minutes
+                .map(|m| format!(" на {} мин", m.max(1)))
+                .unwrap_or_default();
             self.create_alert(
                 "domain_banned",
                 AlertSeverity::Warning,
                 Some(proxy_id),
                 None,
                 Some(&domain),
-                &format!("Proxy {} banned on {} ({})", proxy_id, domain, reason),
+                &format!(
+                    "{} поставлен на паузу{} для {} ({}) — остальные сайты работают",
+                    proxy_name, ttl_note, domain, reason
+                ),
             )
             .await?;
             self.record_event(
@@ -73,6 +84,7 @@ impl Store {
                 Some("manual_unban"),
             )
             .await?;
+            let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
             self.record_event(
                 "domain_unbanned",
                 Some(proxy_id),
@@ -123,6 +135,7 @@ impl Store {
         let mut dirty: HashMap<(String, String), AggregatedDomainUpdate> = HashMap::new();
         let mut payment_required_hits: Vec<(String, String, String)> = Vec::new();
         let mut newly_banned: Vec<(String, String, String, i64, String)> = Vec::new();
+        let mut recovered_domains: Vec<(String, String)> = Vec::new();
         let mut seen_payment_proxies: HashSet<String> = HashSet::new();
         let mut processed = 0usize;
 
@@ -221,6 +234,10 @@ impl Store {
                     new_streak,
                     code_str.clone(),
                 ));
+            } else if new_state == DomainHealthState::Healthy
+                && prev_state != DomainHealthState::Healthy
+            {
+                recovered_domains.push((proxy_id.clone(), domain.clone()));
             }
 
             let entry = dirty.entry(key).or_insert_with(|| AggregatedDomainUpdate {
@@ -300,34 +317,65 @@ impl Store {
         tx.commit().await?;
         drop(health_cache);
 
-        // Post-commit alerts and per-domain slot failover (only runs on rare ban / 402 transitions).
-        for (proxy_id, slot_id, domain) in payment_required_hits {
-            self.create_alert(
-                "payment_required",
-                AlertSeverity::Critical,
-                Some(&proxy_id),
-                Some(&slot_id),
-                Some(&domain),
-                &format!("Proxy {} returned HTTP 402 Payment Required", proxy_id),
-            )
-            .await?;
+        // Auto-resolve stale domain_banned alerts once a domain recovers with 200 OK.
+        for (proxy_id, domain) in recovered_domains {
+            let _ = self.resolve_proxy_domain_alerts(&proxy_id, &domain).await;
         }
 
-        for (proxy_id, slot_id, domain, streak, code_str) in newly_banned {
-            self.create_alert(
-                "domain_banned",
-                AlertSeverity::Warning,
-                Some(&proxy_id),
-                Some(&slot_id),
-                Some(&domain),
-                &format!(
-                    "Proxy {} auto-banned on {} after streak={} ({})",
-                    proxy_id, domain, streak, code_str
-                ),
-            )
-            .await?;
-            self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str)
+        // Post-commit alerts and per-domain slot failover (only runs on rare ban / 402 transitions).
+        if !payment_required_hits.is_empty() || !newly_banned.is_empty() {
+            let proxy_names: HashMap<String, String> = self
+                .list_proxies()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.id, format!("{}:{}", p.host, p.port)))
+                .collect();
+
+            for (proxy_id, slot_id, domain) in payment_required_hits {
+                let pname = proxy_names
+                    .get(&proxy_id)
+                    .map(String::as_str)
+                    .unwrap_or(&proxy_id);
+                self.create_alert(
+                    "payment_required",
+                    AlertSeverity::Critical,
+                    Some(&proxy_id),
+                    Some(&slot_id),
+                    Some(&domain),
+                    &format!(
+                        "{} вернул HTTP 402 (закончилась оплата или лимит у провайдера)",
+                        pname
+                    ),
+                )
                 .await?;
+            }
+
+            for (proxy_id, slot_id, domain, streak, code_str) in newly_banned {
+                let pname = proxy_names
+                    .get(&proxy_id)
+                    .map(String::as_str)
+                    .unwrap_or(&proxy_id);
+                let ttl_min = if code_str == "http_429" {
+                    10
+                } else {
+                    DEFAULT_BAN_TTL_MINS
+                };
+                self.create_alert(
+                    "domain_banned",
+                    AlertSeverity::Warning,
+                    Some(&proxy_id),
+                    Some(&slot_id),
+                    Some(&domain),
+                    &format!(
+                        "{} получил {}× {} от {} — пауза на {} мин только для этого домена (остальные сайты работают)",
+                        pname, streak, code_str, domain, ttl_min
+                    ),
+                )
+                .await?;
+                self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str)
+                    .await?;
+            }
         }
 
         Ok(processed)
@@ -494,6 +542,9 @@ impl Store {
                             Some("ban_ttl_expired"),
                         )
                         .await?;
+                        let _ = self
+                            .resolve_proxy_domain_alerts(&h.proxy_id, &h.domain_key)
+                            .await;
                         changed = true;
                     }
                 }
@@ -512,7 +563,7 @@ impl Store {
                         Some(&p.id),
                         None,
                         None,
-                        &format!("Proxy '{}' ({}:{}) has expired", p.label, p.host, p.port),
+                        &format!("Срок действия прокси {}:{} истёк", p.host, p.port),
                     )
                     .await?;
                     changed = true;
@@ -539,10 +590,7 @@ impl Store {
                         Some(&p.id),
                         None,
                         None,
-                        &format!(
-                            "Proxy '{}' ({}:{}) expires in ~{}h",
-                            p.label, p.host, p.port, hours
-                        ),
+                        &format!("Прокси {}:{} истекает через ~{} ч", p.host, p.port, hours),
                     )
                     .await?;
                 }

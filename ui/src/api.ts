@@ -126,6 +126,8 @@ export const api = {
     apiFetch<{ alerts: AlertView[] }>(`/alerts?only_unacked=${only_unacked}`),
   ackAlert: (id: string) =>
     apiFetch<{ ok: boolean }>(`/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' }),
+  ackAllAlerts: () =>
+    apiFetch<{ ok: boolean; acknowledged: number }>('/alerts/ack-all', { method: 'POST' }),
   listActivity: (limit = 100) => apiFetch<{ events: EventLogEntry[] }>(`/activity?limit=${limit}`),
   refreshFeeds: () => apiFetch<FeedsStatus>('/feeds/refresh', { method: 'POST' }),
 

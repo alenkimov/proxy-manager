@@ -1159,6 +1159,27 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn acknowledge_all_alerts(&self) -> Result<u64> {
+        let res = sqlx::query("UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn resolve_proxy_domain_alerts(&self, proxy_id: &str, domain_key: &str) -> Result<u64> {
+        let domain = normalize_domain_key(domain_key);
+        let res = sqlx::query(
+            r#"UPDATE alerts SET acknowledged = 1
+               WHERE kind = 'domain_banned' AND acknowledged = 0
+                 AND proxy_id = ? AND domain_key = ?"#,
+        )
+        .bind(proxy_id)
+        .bind(&domain)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn record_event(
         &self,
         event_type: &str,
