@@ -572,12 +572,45 @@ async fn ingest_telemetry(
     State(state): State<AppState>,
     Json(req): Json<TelemetryBatchReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let processed = state.store.ingest_telemetry_batch(&req.events).await?;
-    let _ = state.reload_snapshot().await;
-    if processed > 0 {
-        state.notify_change("proxies");
+    let total = req.events.len();
+    let valid: Vec<TelemetryEventInput> = req
+        .events
+        .into_iter()
+        .filter(|ev| ev.status_code.is_some())
+        .collect();
+    let accepted = valid.len();
+    let skipped = total.saturating_sub(accepted);
+
+    if accepted == 0 {
+        return Ok(Json(serde_json::json!({
+            "processed": 0,
+            "accepted": 0,
+            "skipped": skipped,
+            "dropped": 0,
+        })));
     }
-    Ok(Json(serde_json::json!({ "processed": processed })))
+
+    match state.telemetry_tx.try_send(valid) {
+        Ok(()) => Ok(Json(serde_json::json!({
+            "processed": accepted,
+            "accepted": accepted,
+            "skipped": skipped,
+            "dropped": 0,
+        }))),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(batch)) => {
+            // Rare backpressure fallback: never block HTTP client, drop batch cleanly and report count.
+            Ok(Json(serde_json::json!({
+                "processed": 0,
+                "accepted": 0,
+                "skipped": skipped,
+                "dropped": batch.len(),
+            })))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "telemetry worker shutting down".into(),
+        )),
+    }
 }
 
 #[derive(Deserialize)]

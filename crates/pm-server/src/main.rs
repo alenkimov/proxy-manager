@@ -204,7 +204,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
         .with_context(|| format!("failed to bind Control Plane UI port {ui_addr}"))?;
 
     // Initialize Vault, SQLite WAL Store, initial RoutingSnapshot, and Checker on Control Plane runtime.
-    let (app_state, dp_ctx, dp_rx) = cp_runtime.block_on(async {
+    let (app_state, dp_ctx, dp_rx, telemetry_rx) = cp_runtime.block_on(async {
         let vault = SecretVault::load_or_init(&data_dir)?;
         let db_path = data_dir.join("proxy_manager.db");
         let store = Store::connect(&db_path, vault, proxy_display.clone()).await?;
@@ -214,6 +214,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
         let metrics = Arc::new(DataPlaneMetrics::default());
         let registry = Arc::new(ActiveTunnelRegistry::default());
         let (dp_tx, dp_rx) = mpsc::channel(4096);
+        let (telemetry_tx, telemetry_rx) = mpsc::channel(512);
         let (sse_tx, _) = broadcast::channel(512);
 
         let intel = Arc::new(OfflineIntelEngine::load(&data_dir));
@@ -227,6 +228,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             registry: registry.clone(),
             checker,
             in_flight_checks: Arc::new(DashSet::new()),
+            telemetry_tx,
             sse_tx,
             allow_private_rotation: cli.allow_private_rotation,
             ui_url: ui_url.clone(),
@@ -241,7 +243,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             events_tx: dp_tx,
         };
 
-        Ok::<_, anyhow::Error>((state, dp_ctx, dp_rx))
+        Ok::<_, anyhow::Error>((state, dp_ctx, dp_rx, telemetry_rx))
     })?;
 
     // Start Data Plane listener on its dedicated Tokio runtime.
@@ -256,7 +258,7 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
     let cp_state = app_state.clone();
     let cp_shutdown = shutdown.clone();
     cp_runtime.spawn(async move {
-        cp_state.spawn_background_tasks(dp_rx);
+        cp_state.spawn_background_tasks(dp_rx, telemetry_rx);
         let router = routes::build_router(cp_state);
         info!(ui = %ui_url, proxy = %proxy_display, data_dir = %data_dir.display(), "proxy-manager Control Plane ready");
         let server = axum::serve(ui_listener, router).with_graceful_shutdown(async move {

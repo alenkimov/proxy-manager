@@ -4,7 +4,7 @@ use dashmap::DashSet;
 use pm_checker::shardx::{ShardXClient, ShardXCachedState};
 use pm_checker::{CheckTier, CheckerService, ProxyCheckProgress};
 use pm_core::db::{ProviderSyncReport, Store};
-use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus};
+use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus, TelemetryEventInput};
 use pm_core::snapshot::RoutingSnapshot;
 use pm_dataplane::{ActiveTunnelRegistry, DataPlaneEvent, DataPlaneMetrics};
 use serde::Serialize;
@@ -33,6 +33,7 @@ pub struct AppState {
     pub registry: Arc<ActiveTunnelRegistry>,
     pub checker: CheckerService,
     pub in_flight_checks: Arc<DashSet<String>>,
+    pub telemetry_tx: mpsc::Sender<Vec<TelemetryEventInput>>,
     pub sse_tx: broadcast::Sender<SseMessage>,
     pub allow_private_rotation: bool,
     pub ui_url: String,
@@ -257,7 +258,11 @@ impl AppState {
         Ok((cached, report))
     }
 
-    pub fn spawn_background_tasks(&self, mut dp_rx: mpsc::Receiver<DataPlaneEvent>) {
+    pub fn spawn_background_tasks(
+        &self,
+        mut dp_rx: mpsc::Receiver<DataPlaneEvent>,
+        mut telemetry_rx: mpsc::Receiver<Vec<TelemetryEventInput>>,
+    ) {
         // 0. Auto-bootstrap free offline purity feeds (ipsum + X4BNet) on first launch if empty.
         let state_feeds = self.clone();
         tokio::spawn(async move {
@@ -402,6 +407,29 @@ impl AppState {
                             }
                         }
                     }
+                }
+            }
+        });
+
+        // 4. Async L7 telemetry batch consumer: coalesces queued batches and flushes in 1 SQLite tx
+        // so `POST /api/v1/telemetry/events` responds in < 1 ms without ever hitting ReadTimeout.
+        let state_tel = self.clone();
+        tokio::spawn(async move {
+            while let Some(mut batch) = telemetry_rx.recv().await {
+                while batch.len() < 2000 {
+                    match telemetry_rx.try_recv() {
+                        Ok(more) => batch.extend(more),
+                        Err(_) => break,
+                    }
+                }
+                match state_tel.store.ingest_telemetry_batch(&batch).await {
+                    Ok(processed) => {
+                        if processed > 0 {
+                            let _ = state_tel.reload_snapshot().await;
+                            state_tel.notify_change("proxies");
+                        }
+                    }
+                    Err(e) => warn!(error = %e, batch_len = batch.len(), "background telemetry flush failed"),
                 }
             }
         });

@@ -403,7 +403,8 @@ pub struct EventLogEntry {
 pub struct TelemetryEventInput {
     pub slot_id: String,
     pub domain: String,
-    pub status_code: u16,
+    #[serde(default)]
+    pub status_code: Option<u16>,
     pub latency_ms: Option<f64>,
     pub error_code: Option<String>,
 }
