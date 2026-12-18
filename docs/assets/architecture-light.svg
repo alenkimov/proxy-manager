@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" fill="none">
+  <defs>
+    <marker id="arrow-blue-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0969DA"/>
+    </marker>
+    <marker id="arrow-green-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1A7F37"/>
+    </marker>
+    <marker id="arrow-muted-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#57606A"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="449" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
+
+  <!-- Left: Client Projects -->
+  <rect x="24" y="34" width="184" height="382" rx="10" fill="#F6F8FA" stroke="#D0D7DE"/>
+  <text x="42" y="62" fill="#1F2328" font-size="13" font-weight="600" class="sans">Client Projects</text>
+  <text x="42" y="80" fill="#57606A" font-size="11" class="sans">Sticky slots, zero raw creds</text>
+
+  <rect x="38" y="98" width="156" height="52" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="50" y="119" fill="#1F2328" font-size="12" font-weight="600" class="mono">curl_cffi / httpx</text>
+  <text x="50" y="137" fill="#0969DA" font-size="10.5" class="mono">HTTP CONNECT · JA4</text>
+
+  <rect x="38" y="162" width="156" height="52" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="50" y="183" fill="#1F2328" font-size="12" font-weight="600" class="mono">kurigram / pyrogram</text>
+  <text x="50" y="201" fill="#0969DA" font-size="10.5" class="mono">SOCKS5 · MTProto</text>
+
+  <rect x="38" y="226" width="156" height="52" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="50" y="247" fill="#1F2328" font-size="12" font-weight="600" class="mono">reqwest / WebSocket</text>
+  <text x="50" y="265" fill="#0969DA" font-size="10.5" class="mono">HTTP / SOCKS5h</text>
+
+  <rect x="38" y="308" width="156" height="88" rx="7" fill="#FFFFFF" stroke="#1A7F37" stroke-dasharray="4 3"/>
+  <text x="50" y="329" fill="#1A7F37" font-size="11" font-weight="600" class="sans">Optional L7 Telemetry</text>
+  <text x="50" y="347" fill="#57606A" font-size="10.5" class="mono">POST /api/v1/telemetry</text>
+  <text x="50" y="364" fill="#57606A" font-size="10.5" class="sans">402 / 403 / 429 / latency</text>
+  <text x="50" y="381" fill="#57606A" font-size="10.5" class="sans">async batch, 1 SQLite tx</text>
+
+  <!-- Top Center: Data Plane -->
+  <rect x="250" y="34" width="474" height="162" rx="10" fill="#F0F6FF" stroke="#0969DA" stroke-width="1.5"/>
+  <rect x="266" y="48" width="128" height="22" rx="5" fill="#DDF4FF" stroke="#54AEFF"/>
+  <text x="276" y="63" fill="#0969DA" font-size="11" font-weight="600" class="mono">DATA PLANE :1080</text>
+  <text x="406" y="63" fill="#57606A" font-size="11" class="sans">Dedicated Tokio runtime (2 workers) · Strictly lock-free</text>
+
+  <rect x="266" y="84" width="142" height="96" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="278" y="104" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Mixed L4 Listener</text>
+  <text x="278" y="122" fill="#57606A" font-size="10.5" class="mono">peek 1B: 0x05 → S5</text>
+  <text x="278" y="138" fill="#57606A" font-size="10.5" class="mono">else → HTTP CONNECT</text>
+  <text x="278" y="154" fill="#57606A" font-size="10.5" class="mono">BLAKE3 const-time</text>
+  <text x="278" y="170" fill="#0969DA" font-size="10.5" class="sans">0 TLS termination</text>
+
+  <rect x="420" y="84" width="144" height="96" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="432" y="104" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Lock-Free Router</text>
+  <text x="432" y="122" fill="#0969DA" font-size="10.5" class="mono">ArcSwap&lt;Snapshot&gt;</text>
+  <text x="432" y="138" fill="#57606A" font-size="10.5" class="sans">Per-domain overrides</text>
+  <text x="432" y="154" fill="#57606A" font-size="10.5" class="sans">TG DC CIDR + SNI peek</text>
+  <text x="432" y="170" fill="#57606A" font-size="10.5" class="sans">Sticky slots + tag pools</text>
+
+  <rect x="576" y="84" width="132" height="96" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="588" y="104" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Pre-flight + Relay</text>
+  <text x="588" y="122" fill="#9A6700" font-size="10.5" class="sans">Retry on 402/407/err</text>
+  <text x="588" y="138" fill="#57606A" font-size="10.5" class="sans">Cross-proto HTTP↔S5</text>
+  <text x="588" y="154" fill="#57606A" font-size="10.5" class="mono">16 KiB bidir copy</text>
+  <text x="588" y="170" fill="#1A7F37" font-size="10.5" class="sans">1-click cancel token</text>
+
+  <!-- Sync Boundary Arrows -->
+  <line x1="395" y1="244" x2="395" y2="201" stroke="#1A7F37" stroke-width="1.8" marker-end="url(#arrow-green-l)"/>
+  <text x="405" y="220" fill="#1A7F37" font-size="10.5" font-weight="600" class="mono">ArcSwap::store()</text>
+  <text x="405" y="234" fill="#57606A" font-size="10" class="sans">atomic hot-swap</text>
+
+  <line x1="595" y1="196" x2="595" y2="239" stroke="#57606A" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-muted-l)"/>
+  <text x="605" y="218" fill="#57606A" font-size="10.5" class="mono">mpsc::try_send</text>
+  <text x="605" y="232" fill="#57606A" font-size="10" class="sans">failover / traffic</text>
+
+  <!-- Bottom Center: Control Plane -->
+  <rect x="250" y="246" width="474" height="170" rx="10" fill="#F0FDF4" stroke="#1A7F37" stroke-width="1.5"/>
+  <rect x="266" y="260" width="150" height="22" rx="5" fill="#DAFBE1" stroke="#4AC26B"/>
+  <text x="276" y="275" fill="#1A7F37" font-size="11" font-weight="600" class="mono">CONTROL PLANE :8090</text>
+  <text x="428" y="275" fill="#57606A" font-size="11" class="sans">Isolated Tokio runtime (2 workers) · Never blocks L4</text>
+
+  <rect x="266" y="294" width="142" height="106" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="278" y="314" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Axum API + Web UI</text>
+  <text x="278" y="332" fill="#57606A" font-size="10.5" class="sans">React 19 (rust-embed)</text>
+  <text x="278" y="348" fill="#57606A" font-size="10.5" class="sans">Live SSE + EN/RU i18n</text>
+  <text x="278" y="364" fill="#57606A" font-size="10.5" class="sans">SlotAllocator (1..N)</text>
+  <text x="278" y="380" fill="#57606A" font-size="10.5" class="sans">Windows Tray / headless</text>
+
+  <rect x="420" y="294" width="144" height="106" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="432" y="314" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Checker &amp; Providers</text>
+  <text x="432" y="332" fill="#57606A" font-size="10.5" class="sans">Tier 0–3 async probes</text>
+  <text x="432" y="348" fill="#57606A" font-size="10.5" class="sans">mmap MaxMind/ipsum</text>
+  <text x="432" y="364" fill="#57606A" font-size="10.5" class="sans">SSRF-safe IP rotator</text>
+  <text x="432" y="380" fill="#57606A" font-size="10.5" class="sans">ShardX Cloud + p0f</text>
+
+  <rect x="576" y="294" width="132" height="106" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="588" y="314" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Vault &amp; Storage</text>
+  <text x="588" y="332" fill="#1A7F37" font-size="10.5" class="mono">AES-256-GCM Vault</text>
+  <text x="588" y="348" fill="#57606A" font-size="10.5" class="sans">SQLite WAL mode</text>
+  <text x="588" y="364" fill="#57606A" font-size="10.5" class="sans">Domain health + bans</text>
+  <text x="588" y="380" fill="#57606A" font-size="10.5" class="sans">Auto-resolve alerts</text>
+
+  <!-- Right: Upstream Pool -->
+  <rect x="766" y="34" width="170" height="382" rx="10" fill="#F6F8FA" stroke="#D0D7DE"/>
+  <text x="784" y="62" fill="#1F2328" font-size="13" font-weight="600" class="sans">Upstream Pool</text>
+  <text x="784" y="80" fill="#57606A" font-size="11" class="sans">HTTP / HTTPS / SOCKS5</text>
+
+  <rect x="780" y="98" width="142" height="62" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="792" y="119" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Static ISP / DC</text>
+  <text x="792" y="137" fill="#57606A" font-size="10.5" class="sans">ShardX or manual</text>
+  <text x="792" y="151" fill="#1A7F37" font-size="10" class="mono">active · 18–45 ms</text>
+
+  <rect x="780" y="172" width="142" height="62" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="792" y="193" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Residential Sticky</text>
+  <text x="792" y="211" fill="#57606A" font-size="10.5" class="sans">Per-session dedup</text>
+  <text x="792" y="225" fill="#0969DA" font-size="10" class="mono">shared gateway</text>
+
+  <rect x="780" y="246" width="142" height="62" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="792" y="267" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Mobile 4G / 5G</text>
+  <text x="792" y="285" fill="#57606A" font-size="10.5" class="sans">Webhook IP rotation</text>
+  <text x="792" y="299" fill="#9A6700" font-size="10" class="mono">SSRF guard + poll</text>
+
+  <rect x="780" y="328" width="142" height="68" rx="7" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="792" y="349" fill="#1F2328" font-size="11.5" font-weight="600" class="sans">Target Origins</text>
+  <text x="792" y="367" fill="#57606A" font-size="10.5" class="sans">Original TLS intact</text>
+  <text x="792" y="382" fill="#57606A" font-size="10" class="mono">HTTPS · WSS · MTProto</text>
+
+  <!-- Main horizontal arrows -->
+  <line x1="208" y1="130" x2="245" y2="130" stroke="#0969DA" stroke-width="2" marker-end="url(#arrow-blue-l)"/>
+  <line x1="208" y1="352" x2="245" y2="352" stroke="#1A7F37" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-green-l)"/>
+  <line x1="724" y1="130" x2="761" y2="130" stroke="#0969DA" stroke-width="2" marker-end="url(#arrow-blue-l)"/>
+  <line x1="724" y1="330" x2="761" y2="330" stroke="#1A7F37" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-green-l)"/>
+</svg>
