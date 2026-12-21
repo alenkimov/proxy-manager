@@ -464,6 +464,7 @@ export const en = {
   'slots.isolationLabel': 'Isolation mode',
   'slots.isolationShared': 'Shared by domain',
   'slots.isolationExclusive': 'Exclusive proxy',
+  'slots.isolationSharedReadonly': 'Shared read-only (scanners)',
   'slots.failoverLabel': 'Failover on ban',
   'slots.failoverPerDomain': 'Per domain',
   'slots.failoverWholeSlot': 'Whole slot',
@@ -844,7 +845,7 @@ Response \`200 OK\`:
 \`\`\`
 - **Note on \`slot_token\`:** repeated \`POST /api/v1/slots/ensure\` calls for the same \`(project, external_identity_id)\` **always return the exact same active \`slot_token\`** (encrypted inside \`proxy-manager\`). This project does **not** need to persist \`slot_token\` in its own DB — just call \`ensure_slot\` on startup and keep it in memory.
 - \`required_tags\`: leave \`[]\` (draw from all eligible proxies) or configure optionally via env \`PROXY_MANAGER_TAGS\` (available tags: \`GET /api/v1/tags\`).
-- \`isolation_mode\`: \`"shared_by_domain"\` (default) or \`"exclusive_proxy"\`.
+- \`isolation_mode\`: \`"shared_by_domain"\` (default), \`"exclusive_proxy"\`, or \`"shared_readonly"\` (for read-only scanners/tools: piggybacks on non-exclusive shared proxies without consuming account quota and never touches \`exclusive_proxy\` slots).
 - \`failover_mode\`: \`"per_domain"\` (ban on domain A only fails over domain A, keeping other domains and MTProto on the original IP) or \`"whole_slot"\`.
 - If \`primary_proxy_id == null\`, no eligible proxy is available under current limits — handle with an explicit error.
 

@@ -171,13 +171,19 @@ pub fn rank_candidate_proxies(
         }
 
         let occupants = occupancy.get(p.id.as_str()).map(|v| v.as_slice()).unwrap_or(&[]);
+        let account_occupants_count = occupants
+            .iter()
+            .filter(|s| s.isolation_mode != IsolationMode::SharedReadonly)
+            .count();
 
-        // Enforce total proxy max_slots.
-        if (occupants.len() as i64) >= p.max_slots {
+        // SharedReadonly slots piggyback on non-exclusive shared proxies without consuming
+        // account quota, while ExclusiveProxy remains strictly isolated from every other slot.
+        if query.isolation_mode != IsolationMode::SharedReadonly
+            && (account_occupants_count as i64) >= p.max_slots
+        {
             continue;
         }
 
-        // Enforce exclusive_proxy mutual exclusion.
         if query.isolation_mode == IsolationMode::ExclusiveProxy && !occupants.is_empty() {
             continue;
         }
@@ -193,6 +199,9 @@ pub fn rank_candidate_proxies(
         let mut per_domain_counts: HashMap<&str, i64> = HashMap::new();
 
         for occ in occupants {
+            if occ.isolation_mode == IsolationMode::SharedReadonly {
+                continue;
+            }
             let occ_proj = projects_by_id.get(&occ.project_id);
             let occ_domains: HashSet<String> = if occ.target_domains.is_empty() {
                 occ_proj
@@ -223,18 +232,18 @@ pub fn rank_candidate_proxies(
             for d in &target_domains {
                 if occ_domains.contains(d) {
                     any_overlap = true;
-                    // Cross-project exclusive domain collision check.
+                    // Cross-project exclusive domain collision check (always respected, even by SharedReadonly).
                     if occ.project_id != query.project.id
                         && (req_exclusive.contains(d) || occ_exclusive.contains(d))
                     {
                         continue 'proxy_loop;
                     }
-                    // Also check: if another project already uses the same domain, respect strictest limit
-                    // (for same-project or non-exclusive cross-project sharing).
-                    let cnt = per_domain_counts.entry(d.as_str()).or_insert(0);
-                    *cnt += 1;
-                    if *cnt >= effective_domain_limit {
-                        continue 'proxy_loop;
+                    if query.isolation_mode != IsolationMode::SharedReadonly {
+                        let cnt = per_domain_counts.entry(d.as_str()).or_insert(0);
+                        *cnt += 1;
+                        if *cnt >= effective_domain_limit {
+                            continue 'proxy_loop;
+                        }
                     }
                 }
             }
@@ -246,9 +255,13 @@ pub fn rank_candidate_proxies(
         // Lower score is better.
         let mut score = 0.0_f64;
 
-        // Priority 1: Prefer zero domain overlap (cross-project disjoint reuse is nearly free).
-        score += (overlapping_slots_count as f64) * 10_000.0;
-        score += (occupants.len() as f64) * 150.0;
+        // Priority 1: Prefer zero domain overlap for account slots; for SharedReadonly spread evenly across least-loaded shared proxies.
+        if query.isolation_mode == IsolationMode::SharedReadonly {
+            score += (occupants.len() as f64) * 300.0;
+        } else {
+            score += (overlapping_slots_count as f64) * 10_000.0;
+            score += (account_occupants_count as f64) * 150.0;
+        }
 
         // Priority 2: Latency on target domains (or fallback to Tier 0/1 ping).
         let mut domain_latencies = Vec::new();
@@ -703,5 +716,103 @@ mod tests {
             s3.primary_proxy_id == s1.primary_proxy_id
                 || s3.primary_proxy_id == s2.primary_proxy_id
         );
+    }
+
+    #[tokio::test]
+    async fn shared_readonly_coexists_on_full_shared_proxy_but_never_touches_exclusive() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([2u8; 32]))
+            .await
+            .unwrap();
+
+        let parsed = parse_bulk_proxies(
+            "http://10.0.1.1:8080\nhttp://10.0.1.2:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticIsp,
+            &[],
+        );
+        // max_slots = 1 so the shared proxy is immediately at 1/1 capacity.
+        store.import_proxies(&parsed.parsed, 1, None).await.unwrap();
+
+        store
+            .create_project(CreateProjectInput {
+                slug: "trader".into(),
+                name: "Trader".into(),
+                declared_domains: vec!["api.market.example".into()],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 1,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+
+        let excl = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "trader".into(),
+                external_identity_id: "acct:vip".into(),
+                label: "VIP Trader".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::ExclusiveProxy,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: Some(1),
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+
+        let shared = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "trader".into(),
+                external_identity_id: "acct:std".into(),
+                label: "Std Account".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedByDomain,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        assert_ne!(excl.primary_proxy_id, shared.primary_proxy_id);
+
+        // Normal account slot gets None (both proxies at capacity / exclusive).
+        let extra_acct = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "trader".into(),
+                external_identity_id: "acct:extra".into(),
+                label: "Extra".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedByDomain,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        assert!(extra_acct.primary_proxy_id.is_none());
+
+        // Read-only scanner MUST NOT land on ExclusiveProxy, and MUST succeed on the full SharedByDomain proxy.
+        let scanner = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "trader".into(),
+                external_identity_id: "tool:scanner".into(),
+                label: "Read-only Scanner".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedReadonly,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(scanner.primary_proxy_id, shared.primary_proxy_id);
+        assert_ne!(scanner.primary_proxy_id, excl.primary_proxy_id);
     }
 }

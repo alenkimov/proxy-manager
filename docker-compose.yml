@@ -17,6 +17,8 @@ services:
       PM_BIND_UI: "0.0.0.0:8090"
       PM_DATA_DIR: "/data"
       PM_HEADLESS: "true"
+      # Optional: advertise an external host:port in slot URLs when mapped to a different host port (e.g. 8080:1080)
+      # PM_ADVERTISED_PROXY_ADDR: "127.0.0.1:8080"
       # Optional: set a fixed 64-hex-char AES-256 master key (otherwise auto-generated in /data/master.key)
       # PM_MASTER_KEY: ""
     volumes:

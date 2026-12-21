@@ -9,6 +9,7 @@
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--bind-proxy <ADDR>` | `PM_BIND_PROXY` | `127.0.0.1:1080` | Listen address for the single-port mixed `HTTP CONNECT` / `SOCKS5` Data Plane. |
+| `--advertised-proxy-addr <HOST:PORT>` | `PM_ADVERTISED_PROXY_ADDR` | Derived from `PM_BIND_PROXY` | External `host:port` advertised in slot URLs (`http_proxy_url` / `socks5_proxy_url`) and Web UI — useful behind Docker port mappings (e.g. `127.0.0.1:8080`). |
 | `--bind-ui <ADDR>` | `PM_BIND_UI` | `127.0.0.1:8090` | Listen address for the Control Plane REST API, SSE stream, and embedded Web UI. |
 | `--data-dir <PATH>` | `PM_DATA_DIR` | Auto-resolved\* | Directory for `proxy_manager.db` (SQLite WAL), `master.key`, `feeds/`, and Windows GUI log. |
 | `--headless` | `PM_HEADLESS` | `false` | Run without the Windows system tray icon. Non-Windows builds always run headless. |

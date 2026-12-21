@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long, env = "PM_BIND_PROXY", default_value = "127.0.0.1:1080")]
     bind_proxy: String,
 
+    /// External host:port advertised in slot proxy URLs and UI (useful behind Docker port mapping, e.g. 127.0.0.1:8080)
+    #[arg(long, env = "PM_ADVERTISED_PROXY_ADDR")]
+    advertised_proxy_addr: Option<String>,
+
     /// Address for the Control Plane REST API + Embedded Web UI
     #[arg(long, env = "PM_BIND_UI", default_value = "127.0.0.1:8090")]
     bind_ui: String,
@@ -152,7 +156,13 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
     } else {
         proxy_addr.ip().to_string()
     };
-    let proxy_display = format!("{}:{}", display_host, proxy_addr.port());
+    let proxy_display = cli
+        .advertised_proxy_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}:{}", display_host, proxy_addr.port()));
     let ui_display_host = if ui_addr.ip().is_unspecified() {
         "127.0.0.1".to_string()
     } else {

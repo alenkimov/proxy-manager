@@ -468,6 +468,7 @@ export const ru = {
   'slots.isolationLabel': 'Режим изоляции',
   'slots.isolationShared': 'Общий по доменам',
   'slots.isolationExclusive': 'Выделенный прокси',
+  'slots.isolationSharedReadonly': 'Общий read-only (сканеры)',
   'slots.failoverLabel': 'Переключение при бане',
   'slots.failoverPerDomain': 'По домену',
   'slots.failoverWholeSlot': 'Весь слот',
@@ -843,7 +844,7 @@ export const ruPrompt: PromptTemplates = {
 \`\`\`
 - **Важно про \`slot_token\`:** повторный вызов \`POST /api/v1/slots/ensure\` с теми же \`(project, external_identity_id)\` **всегда возвращает тот же самый действующий \`slot_token\`** (он зашифрован на стороне \`proxy-manager\`). Поэтому проекту **не нужно** сохранять \`slot_token\` в своей БД — достаточно вызывать \`ensure_slot\` на старте и держать в памяти.
 - \`required_tags\`: оставь \`[]\` (брать из всех доступных прокси) или передавай опционально через env \`PROXY_MANAGER_TAGS\` (список тегов в сервисе: \`GET /api/v1/tags\`).
-- \`isolation_mode\`: \`"shared_by_domain"\` (по умолчанию) или \`"exclusive_proxy"\`.
+- \`isolation_mode\`: \`"shared_by_domain"\` (по умолчанию), \`"exclusive_proxy"\` или \`"shared_readonly"\` (для read-only сканеров/инструментов: подселяется на не-эксклюзивные общие прокси без расхода квоты аккаунтов и никогда не трогает \`exclusive_proxy\`).
 - \`failover_mode\`: \`"per_domain"\` (при бане домена A переключается только домен A, остальные домены и MTProto остаются на старом IP) или \`"whole_slot"\`.
 - Если \`primary_proxy_id == null\` — свободных прокси под лимиты нет; обработай это явной ошибкой.
 

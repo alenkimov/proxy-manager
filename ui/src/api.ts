@@ -116,7 +116,7 @@ export const api = {
     label: string;
     required_tags: string[];
     target_domains: string[];
-    isolation_mode: 'shared_by_domain' | 'exclusive_proxy';
+    isolation_mode: 'shared_by_domain' | 'exclusive_proxy' | 'shared_readonly';
     failover_mode: 'per_domain' | 'whole_slot';
     max_accounts_per_proxy_override?: number | null;
     preferred_proxy_id?: string | null;

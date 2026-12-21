@@ -427,6 +427,7 @@ export function SlotsView({ projects, slots, proxies, onRefresh, onToast }: Prop
             >
               <option value="shared_by_domain">{t('slots.isolationShared')}</option>
               <option value="exclusive_proxy">{t('slots.isolationExclusive')}</option>
+              <option value="shared_readonly">{t('slots.isolationSharedReadonly')}</option>
             </select>
           </div>
           <div className="field">

@@ -8,7 +8,7 @@ export type ProxyStatus =
   | 'expired'
   | 'payment_required';
 export type DomainHealthState = 'healthy' | 'degraded' | 'banned' | 'half_open';
-export type IsolationMode = 'shared_by_domain' | 'exclusive_proxy';
+export type IsolationMode = 'shared_by_domain' | 'exclusive_proxy' | 'shared_readonly';
 export type FailoverMode = 'per_domain' | 'whole_slot';
 export type CheckTier = 'tier0_liveness' | 'tier1_intel' | 'tier2_fraud' | 'tier3_domains';
 

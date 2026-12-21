@@ -131,6 +131,7 @@ impl DomainHealthState {
 pub enum IsolationMode {
     SharedByDomain,
     ExclusiveProxy,
+    SharedReadonly,
 }
 
 impl IsolationMode {
@@ -138,12 +139,14 @@ impl IsolationMode {
         match self {
             Self::SharedByDomain => "shared_by_domain",
             Self::ExclusiveProxy => "exclusive_proxy",
+            Self::SharedReadonly => "shared_readonly",
         }
     }
 
     pub fn from_db(s: &str) -> Self {
         match s {
             "exclusive_proxy" => Self::ExclusiveProxy,
+            "shared_readonly" => Self::SharedReadonly,
             _ => Self::SharedByDomain,
         }
     }
