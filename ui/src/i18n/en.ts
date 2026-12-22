@@ -134,6 +134,8 @@ export const en = {
   'proxies.emptyTitle': 'No proxies yet',
   'proxies.emptyDesc':
     'Click "Import" and paste proxies in any format — the editor highlights tokens, duplicates, and errors live.',
+  'proxies.emptyShardXBefore': 'Need proxies?',
+  'proxies.emptyShardXLink': 'Get ShardX with built-in API sync',
   'proxies.emptyFilteredTitle': 'No proxies match current filters',
   'proxies.emptyFilteredDesc': 'Try clearing country, ASN, tag, or status filters.',
   'proxies.selectAllAria': 'Select all',
@@ -540,6 +542,7 @@ export const en = {
   // Providers & Feeds View
   'providers.title': 'Providers & Feeds',
   'providers.shardxTitle': 'ShardX Cloud API',
+  'providers.shardxSiteTitle': 'Open ShardX website',
   'providers.statusConnected': 'connected',
   'providers.statusNotConfigured': 'not configured',
   'providers.syncTime': 'sync: {time}',
@@ -548,6 +551,7 @@ export const en = {
   'providers.btnSync': 'Sync now',
   'providers.disconnectTitle': 'Disconnect ShardX API (existing proxies remain in database)',
   'providers.guideTitle': 'Where to find your ShardX API key',
+  'providers.createAccountBtn': 'Create ShardX account',
   'providers.openDashboardBtn': 'Open dashboard (API)',
   'providers.docsLink': 'Docs',
   'providers.step1Before': 'Open the link above (or in ShardX click ',

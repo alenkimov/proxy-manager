@@ -11,7 +11,7 @@ import {
   formatTime,
 } from '../i18n/format';
 import type { ProviderView, ProxyProtocol, SummaryResponse } from '../types';
-import { ShardXIcon } from './ShardXIcon';
+import { SHARDX_REF_URL, ShardXIcon } from './ShardXIcon';
 
 interface Props {
   summary: SummaryResponse | null;
@@ -173,8 +173,17 @@ export function ProvidersView({ summary, providers, onRefresh, onToast }: Props)
         <section className="surface-card">
           <div className="surface-card-head">
             <div className="row-flex" style={{ gap: 8 }}>
-              <ShardXIcon size={15} />
-              <strong style={{ fontSize: 12.5 }}>{t('providers.shardxTitle')}</strong>
+              <a
+                href={SHARDX_REF_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="row-flex"
+                title={t('providers.shardxSiteTitle')}
+                style={{ gap: 8, color: 'inherit', textDecoration: 'none' }}
+              >
+                <ShardXIcon size={15} />
+                <strong style={{ fontSize: 12.5 }}>{t('providers.shardxTitle')}</strong>
+              </a>
               {shardx ? (
                 <span className="pill pill-green">{t('providers.statusConnected')}</span>
               ) : (
@@ -247,6 +256,18 @@ export function ProvidersView({ summary, providers, onRefresh, onToast }: Props)
                   <div className="row-flex" style={{ justifyContent: 'space-between', gap: 8 }}>
                     <span style={{ fontSize: 12, fontWeight: 500 }}>{t('providers.guideTitle')}</span>
                     <div className="row-flex" style={{ gap: 6 }}>
+                      {!shardx && (
+                        <a
+                          href={SHARDX_REF_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-xs"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <ShardXIcon size={11} /> {t('providers.createAccountBtn')}{' '}
+                          <ExternalLink size={11} />
+                        </a>
+                      )}
                       <a
                         href="https://dashboard.shardx.com/en/profile?tab=api-key"
                         target="_blank"

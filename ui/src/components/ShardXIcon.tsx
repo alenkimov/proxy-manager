@@ -1,3 +1,5 @@
+export const SHARDX_REF_URL = 'https://shardx.com?ref=3346';
+
 interface Props {
   size?: number;
   className?: string;

@@ -103,6 +103,9 @@ proxy_url = "http://<slot_id>:<slot_token>@127.0.0.1:1080"  # or socks5h://...
 proxy = {"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080, "username": "<slot_id>", "password": "<slot_token>"}
 ```
 
+### Need Proxies?
+`proxy-manager` works with any standard HTTP/SOCKS5 proxy provider. If you want native API sync (auto-import, exact expiry dates, wallet balance alerts, and TCP/p0f OS fingerprint switching), it ships with built-in [**ShardX**](https://shardx.com?ref=3346) integration *(referral link — supports the project)*.
+
 > [!NOTE]
 > The Control Plane (`:8090`) has no built-in authentication middleware and binds to `127.0.0.1:8090` by default. Keep it on localhost, a private Docker network, or behind an authenticated reverse proxy / VPN.
 
@@ -133,7 +136,7 @@ proxy = {"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080, "username": 
 | **L4 Data Plane (`:1080`)** | Single-port mixed `HTTP CONNECT`, plain HTTP, and `SOCKS5` listener; pure TCP passthrough with zero TLS termination; transparent cross-protocol translation (e.g. SOCKS5 client → HTTP upstream); pre-flight failover on `402` / `407` / TCP error / timeout before `200 Established` (up to 3 candidates, 4 s per attempt); 1-click hot-swap; pre-connect Telegram MTProto DC CIDR classifier (9 CIDRs) + read-only 20 ms TLS SNI peek on raw IPv4 `:443`. |
 | **Multi-Project `SlotAllocator`** | Sticky `1..N` per-domain account quotas (`s_<project>_<ulid>`); safe cross-project reuse of a single proxy when target domains are disjoint; hard collision protection on `exclusive_domains`; per-domain bans & `slot_domain_overrides` (pausing one domain without touching others); `shared_by_domain` vs `exclusive_proxy` isolation; multi-factor ranking (domain overlap → EWMA latency → IP purity → `/24` & ASN diversity → expiry headroom); 1-click `swap-all` evacuation with `dry_run` preview; stateless `pool.<tag>.<project>` round-robin selector. |
 | **Checker & Offline IP Intel** | Tier 0–3 async checker (`--check-concurrency`, default 32, max 64): **Tier 0** L4 `CONNECT` / SOCKS5 `ATYP=0x03` probe (`6 s` step / `12 s` deadline, auto-detects `402`); **Tier 1** Exit IP + Geo/ASN + `< 1 µs` offline enrichment via `mmap` MaxMind GeoLite2 (`City`/`ASN`), `stamparm/ipsum`, and `X4BNet/lists_vpn`; **Tier 2** direct passive `ipapi.is` fraud scoring (never routed through the proxy); **Tier 3** proxied per-domain HTTPS probes. Virtualized `ProxyBulkEditor` parses mixed antidetect formats with RFC 3986 encoding and per-session BLAKE3 deduplication. |
-| **Mobile Rotation & ShardX Cloud** | Mobile webhook IP rotation with cooldown enforcement, DNS-resolving SSRF guard (blocks loopback, link-local / cloud metadata `169.254/16`, RFC 1918, CGNAT, and IPv6 ULA unless `--allow-private-rotation` is set), and 8×3 s exit-IP change polling. Built-in **ShardX Cloud API** sync: hourly DC/ISP order & proxy sync, wallet balance & 72 h due-renewal low-balance alerting, residential traffic bars, order renew (`Idempotency-Key`) & auto-renewal toggles, per-IP `del-np`, and TCP/p0f OS fingerprint switching (`win11` / `win10` / `macos` / `ios` / `android` / `linux`). |
+| **Mobile Rotation & ShardX Cloud** | Mobile webhook IP rotation with cooldown enforcement, DNS-resolving SSRF guard (blocks loopback, link-local / cloud metadata `169.254/16`, RFC 1918, CGNAT, and IPv6 ULA unless `--allow-private-rotation` is set), and 8×3 s exit-IP change polling. Built-in [**ShardX Cloud API**](https://shardx.com?ref=3346) sync: hourly DC/ISP order & proxy sync, wallet balance & 72 h due-renewal low-balance alerting, residential traffic bars, order renew (`Idempotency-Key`) & auto-renewal toggles, per-IP `del-np`, and TCP/p0f OS fingerprint switching (`win11` / `win10` / `macos` / `ios` / `android` / `linux`). |
 | **Vault, Telemetry & Operations** | AES-256-GCM `SecretVault` at rest (`PM_MASTER_KEY` or auto-generated `0600` `master.key`) — `GET` routes and logs never expose plaintext passwords, rotation URLs, or API keys; explicit audited reveal & opt-in direct lease (`allow_direct_credentials`). Async batch L7 telemetry (`POST /api/v1/telemetry/events`) coalesced into 1 SQLite WAL transaction (`403` ×3 → 15 min ban, `429` ×5 → 10 min ban). Health & Alerts with 24 h Ack snooze, Ack-All, and auto-resolve. Built-in EN/RU AI Integration Prompt generator, instant EN/RU switching across Web UI + backend alerts + Windows System Tray (with autostart & live status badge). |
 
 ---
@@ -158,7 +161,7 @@ Every view is embedded inside the single binary via `rust-embed`, receives live 
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/providers-view.webp" alt="ShardX Cloud API sync and Offline IP Intelligence feeds" /><br />
-      <strong>ShardX Cloud &amp; Offline Intel</strong><br />
+      <strong><a href="https://shardx.com?ref=3346">ShardX Cloud</a> &amp; Offline Intel</strong><br />
       Track wallet balance, 72 h auto-renewals, residential traffic quotas, and order status alongside local <code>&lt; 1 µs</code> <code>ipsum</code>, <code>X4BNet</code>, and MaxMind MMDB feeds.
     </td>
     <td width="50%" valign="top">

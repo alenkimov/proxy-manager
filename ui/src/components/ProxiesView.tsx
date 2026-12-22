@@ -11,6 +11,7 @@ import {
   Columns3,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   Plus,
   RefreshCw,
@@ -49,7 +50,7 @@ import { parseBulkLinesLive } from '../utils/proxyParser';
 import { CountryFlag } from './CountryFlag';
 import { ModalDialog } from './ModalDialog';
 import { ProxyBulkEditor } from './ProxyBulkEditor';
-import { ShardXIcon } from './ShardXIcon';
+import { SHARDX_REF_URL, ShardXIcon } from './ShardXIcon';
 
 interface Props {
   proxies: ProxyView[];
@@ -1285,14 +1286,38 @@ export function ProxiesView({
                     : t('proxies.emptyFilteredDesc')}
                 </div>
                 {proxies.length === 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ marginTop: 4 }}
-                    onClick={() => setImportOpen(true)}
-                  >
-                    <Plus size={14} /> {t('proxies.importEmptyBtn')}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ marginTop: 4 }}
+                      onClick={() => setImportOpen(true)}
+                    >
+                      <Plus size={14} /> {t('proxies.importEmptyBtn')}
+                    </button>
+                    <div
+                      className="row-flex muted"
+                      style={{ marginTop: 8, gap: 6, fontSize: 12 }}
+                    >
+                      <ShardXIcon size={12} />
+                      <span>{t('proxies.emptyShardXBefore')}</span>
+                      <a
+                        href={SHARDX_REF_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="row-flex"
+                        style={{
+                          gap: 4,
+                          color: 'var(--text-sec)',
+                          textDecoration: 'underline',
+                          textUnderlineOffset: 2,
+                        }}
+                      >
+                        {t('proxies.emptyShardXLink')}
+                        <ExternalLink size={11} />
+                      </a>
+                    </div>
+                  </>
                 )}
               </div>
             ) : (

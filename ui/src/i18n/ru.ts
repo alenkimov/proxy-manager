@@ -136,6 +136,8 @@ export const ru = {
   'proxies.emptyTitle': 'Список прокси пуст',
   'proxies.emptyDesc':
     'Нажмите «Импорт» и вставьте список прокси в любом формате — редактор подсветит токены, дубли и ошибки на лету.',
+  'proxies.emptyShardXBefore': 'Нет прокси?',
+  'proxies.emptyShardXLink': 'Купить на ShardX (автосинхронизация по API)',
   'proxies.emptyFilteredTitle': 'По текущему фильтру ничего не найдено',
   'proxies.emptyFilteredDesc': 'Попробуйте сбросить фильтр по стране, ASN, тегу или статусу.',
   'proxies.selectAllAria': 'Выбрать все',
@@ -546,6 +548,7 @@ export const ru = {
   // Providers & Feeds View
   'providers.title': 'Провайдеры и офлайн-базы',
   'providers.shardxTitle': 'ShardX Cloud API',
+  'providers.shardxSiteTitle': 'Открыть сайт ShardX',
   'providers.statusConnected': 'подключён',
   'providers.statusNotConfigured': 'не настроен',
   'providers.syncTime': 'синк: {time}',
@@ -554,6 +557,7 @@ export const ru = {
   'providers.btnSync': 'Синхронизировать',
   'providers.disconnectTitle': 'Отключить ShardX API (существующие прокси останутся в таблице)',
   'providers.guideTitle': 'Где взять API-ключ ShardX',
+  'providers.createAccountBtn': 'Создать аккаунт ShardX',
   'providers.openDashboardBtn': 'Открыть кабинет (API)',
   'providers.docsLink': 'Документация',
   'providers.step1Before': 'Перейдите по кнопке выше (или в кабинете ShardX нажмите ',

@@ -103,6 +103,9 @@ proxy_url = "http://<slot_id>:<slot_token>@127.0.0.1:1080"  # или socks5h://.
 proxy = {"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080, "username": "<slot_id>", "password": "<slot_token>"}
 ```
 
+### Нужны прокси?
+`proxy-manager` работает с любыми HTTP/SOCKS5-прокси. Если нужна нативная синхронизация по API (автоимпорт, точные сроки, алерты баланса и смена TCP/p0f-отпечатка ОС), из коробки встроена интеграция с [**ShardX**](https://shardx.com?ref=3346) *(реферальная ссылка — поддерживает развитие проекта)*.
+
 > [!NOTE]
 > Control Plane (`:8090`) не имеет встроенной авторизации и по умолчанию слушает только `127.0.0.1:8090`. Держите его на localhost, внутри приватной Docker-сети или за reverse-proxy с аутентификацией / VPN.
 
@@ -133,7 +136,7 @@ proxy = {"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080, "username": 
 | **L4 Data Plane (`:1080`)** | Один порт для `HTTP CONNECT`, plain HTTP и `SOCKS5`; чистый TCP passthrough без терминации TLS; кросс-протокольная трансляция (например, SOCKS5-клиент → HTTP-апстрим и обратно); pre-flight failover при `402` / `407` / TCP-ошибке / таймауте до ответа `200 Established` (до 3 кандидатов, таймаут 4 с на попытку); 1-click hot-swap; распознавание 9 официальных Telegram MTProto DC CIDR до коннекта + read-only 20 мс TLS SNI peek на raw IPv4 `:443`. |
 | **Мультипроектный `SlotAllocator`** | Липкие квоты `1..N` аккаунтов на домен (`s_<project>_<ulid>`); безопасное переиспользование одного прокси проектами с непересекающимися доменами; жёсткая защита от коллизий на `exclusive_domains`; пер-доменные баны и `slot_domain_overrides` (пауза на одном сайте не затрагивает остальные); режимы изоляции `shared_by_domain` и `exclusive_proxy`; ранжирование кандидатов (пересечение доменов → EWMA-латентность → чистота IP → разнообразие `/24` и ASN → запас до истечения срока); массовая эвакуация `swap-all` с `dry_run`-планом; stateless-пулы `pool.<tag>.<project>`. |
 | **Чекер и офлайн IP-интеллект** | Асинхронный чекер Tier 0–3 (`--check-concurrency`, по умолчанию 32, макс. 64): **Tier 0** честный L4-зонд `CONNECT` / SOCKS5 `ATYP=0x03` (`6 с` шаг / `12 с` дедлайн, автодетект `402`); **Tier 1** Exit IP + Geo/ASN + локальное обогащение `< 1 µs` через `mmap` MaxMind GeoLite2 (`City`/`ASN`), `stamparm/ipsum` и `X4BNet/lists_vpn`; **Tier 2** пассивный фрод-скоринг `ipapi.is` напрямую с Control Plane (мимо прокси); **Tier 3** доменные HTTPS-зонды. Виртуализированный `ProxyBulkEditor` парсит смешанные антидетект-форматы со строгим RFC 3986 и дедупликацией резидентских сессий по BLAKE3. |
-| **Мобильная ротация и ShardX Cloud** | Ротация IP по вебхуку с контролем cooldown, DNS-проверкой SSRF (блокирует loopback, link-local / cloud metadata `169.254/16`, RFC 1918, CGNAT и IPv6 ULA без явного `--allow-private-rotation`) и поллингом смены exit IP (8×3 с). Встроенная интеграция **ShardX Cloud API**: ежечасный синк DC/ISP заказов и прокси, баланс кошелька и алерты низкого баланса по автопродлениям в ближайшие 72 ч, полоски остатка резидентского трафика, продление заказов (`Idempotency-Key`) и переключатель автопродления, управление `del-np` («не продлевать этот IP») и TCP/p0f-отпечатком ОС (`win11` / `win10` / `macos` / `ios` / `android` / `linux`). |
+| **Мобильная ротация и ShardX Cloud** | Ротация IP по вебхуку с контролем cooldown, DNS-проверкой SSRF (блокирует loopback, link-local / cloud metadata `169.254/16`, RFC 1918, CGNAT и IPv6 ULA без явного `--allow-private-rotation`) и поллингом смены exit IP (8×3 с). Встроенная интеграция [**ShardX Cloud API**](https://shardx.com?ref=3346): ежечасный синк DC/ISP заказов и прокси, баланс кошелька и алерты низкого баланса по автопродлениям в ближайшие 72 ч, полоски остатка резидентского трафика, продление заказов (`Idempotency-Key`) и переключатель автопродления, управление `del-np` («не продлевать этот IP») и TCP/p0f-отпечатком ОС (`win11` / `win10` / `macos` / `ios` / `android` / `linux`). |
 | **Vault, телеметрия и эксплуатация** | Шифрование секретов в покое через AES-256-GCM `SecretVault` (`PM_MASTER_KEY` или автогенерируемый `master.key` с правами `0600`) — `GET`-роуты и логи не возвращают пароли, rotation URL и API-ключи; аудит явного раскрытия секрета и опциональный `lease` (`allow_direct_credentials`). Асинхронная пакетная L7-телеметрия (`POST /api/v1/telemetry/events`) в одной SQLite WAL транзакции (`403` ×3 → пауза 15 мин, `429` ×5 → пауза 10 мин). Health & Alerts с 24 ч Ack-снозом, Ack-All и авторезолвом. Встроенный EN/RU AI Integration Prompt, мгновенное переключение EN/RU без рестарта для Web UI, бэкенд-алертов и системного трея Windows. |
 
 ---
@@ -158,7 +161,7 @@ proxy = {"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080, "username": 
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/providers-view.webp" alt="Интеграция ShardX Cloud API и офлайн-фиды чистоты IP" /><br />
-      <strong>ShardX Cloud и офлайн-фиды</strong><br />
+      <strong><a href="https://shardx.com?ref=3346">ShardX Cloud</a> и офлайн-фиды</strong><br />
       Баланс кошелька, ближайшие автопродления, резидентский трафик и управление заказами рядом с локальными фидами <code>&lt; 1 µs</code> (<code>ipsum</code>, <code>X4BNet</code>, MaxMind MMDB).
     </td>
     <td width="50%" valign="top">

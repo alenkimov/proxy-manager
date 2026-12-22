@@ -55,7 +55,7 @@ The Control Plane listens on `PM_BIND_UI` (default `http://127.0.0.1:8090`). All
 | `GET /api/v1/feeds/status` | Offline feed counts (`ipsum`, `X4BNet` VPN/DC CIDRs) and MaxMind MMDB load status. |
 | `POST /api/v1/feeds/refresh` | Download latest `ipsum` & `X4BNet` feeds and recompute offline purity scores across all proxies. |
 | `GET /api/v1/providers` | List configured providers (`ProviderView`, no API keys). |
-| `POST /api/v1/providers/shardx` | Verify ShardX API key against `/user/api/me`, encrypt at rest, and optionally sync immediately. |
+| `POST /api/v1/providers/shardx` | Verify [ShardX](https://shardx.com?ref=3346) API key against `/user/api/me`, encrypt at rest, and optionally sync immediately. |
 | `DELETE /api/v1/providers/{id}` | Disconnect provider (keeps existing proxies locally, clears provider metadata). |
 | `POST /api/v1/providers/{id}/sync` | Sync active/on-hold orders, proxies, wallet balance, and residential traffic from ShardX. |
 | `POST /api/v1/providers/{id}/shardx/orders/{order_id}/auto-renewal` | Toggle auto-renewal on a ShardX DC/ISP order. |
