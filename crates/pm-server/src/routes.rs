@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use crate::tray_i18n::TrayLocale;
+use crate::tray_i18n::{TrayLocale, api_error_ru, release_title_ru};
 use crate::ui_embed::serve_ui;
 use axum::{
     Json, Router,
@@ -23,7 +23,16 @@ use pm_core::models::{
 use pm_core::parser::parse_bulk_proxies;
 use serde::Deserialize;
 use std::convert::Infallible;
+use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
+
+const APP_NAME: &str = "proxy-manager";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GIT_SHA: &str = env!("PM_GIT_SHA");
+const BUILT_AT: &str = env!("PM_BUILT_AT");
+const CONTRACT_VERSION: u32 = 1;
+const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+const RELEASES_CACHE_TTL: Duration = Duration::from_secs(900);
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 
@@ -51,13 +60,89 @@ impl ApiError {
     }
 }
 
+fn scrub_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ','))
+            .unwrap_or(tail.len());
+        let segment = &tail[..end];
+        if let Some(at_pos) = segment.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&segment[at_pos + 1..]);
+        } else {
+            out.push_str(segment);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+
+    for marker in ["Bearer ", "bearer ", "api_key=", "password=", "token="] {
+        while let Some(pos) = out.find(marker) {
+            let val_start = pos + marker.len();
+            let tail = &out[val_start..];
+            if tail.starts_with("***") {
+                break;
+            }
+            let val_end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .unwrap_or(tail.len());
+            out.replace_range(val_start..val_start + val_end, "***");
+        }
+    }
+
+    let first_line = out.lines().next().unwrap_or("").trim();
+    if first_line.len() > 240 {
+        format!("{}...", &first_line[..240])
+    } else {
+        first_line.to_string()
+    }
+}
+
+fn default_error_code(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "HTTP_400",
+        401 => "HTTP_401",
+        403 => "HTTP_403",
+        404 => "HTTP_404",
+        409 => "HTTP_409",
+        422 => "HTTP_422",
+        429 => "HTTP_429",
+        502 => "HTTP_502",
+        503 => "HTTP_503",
+        504 => "HTTP_504",
+        _ => "HTTP_500",
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let status_code = self.status.as_u16();
+        let sanitized = scrub_secrets(&self.message);
+        let code = self.code.unwrap_or_else(|| default_error_code(self.status));
+        let (message_ru, action_hint_ru) = api_error_ru(self.code, status_code);
+        let severity = match status_code {
+            404 | 409 | 422 => "warning",
+            _ => "error",
+        };
+        let retryable = matches!(status_code, 408 | 429 | 502..=504);
+
         let mut body = serde_json::Map::new();
-        body.insert("error".into(), serde_json::Value::String(self.message));
-        if let Some(code) = self.code {
-            body.insert("error_code".into(), serde_json::Value::String(code.into()));
+        body.insert("ok".into(), serde_json::Value::Bool(false));
+        body.insert("error".into(), serde_json::Value::String(sanitized.clone()));
+        body.insert("error_code".into(), serde_json::Value::String(code.into()));
+        body.insert("error_severity".into(), serde_json::Value::String(severity.into()));
+        body.insert("message_ru".into(), serde_json::Value::String(message_ru.into()));
+        if let Some(hint) = action_hint_ru {
+            body.insert("action_hint_ru".into(), serde_json::Value::String(hint.into()));
         }
+        body.insert("retryable".into(), serde_json::Value::Bool(retryable));
+        body.insert("technical_detail".into(), serde_json::Value::String(sanitized));
         if let Some(params) = self.params {
             body.insert("error_params".into(), params);
         }
@@ -121,6 +206,10 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(api_health))
+        .route("/api/health", get(api_health))
+        .route("/api/version", get(api_version))
+        .route("/api/releases/latest", get(api_releases_latest))
         .nest("/api/v1", api)
         .fallback(serve_ui)
         .layer(CorsLayer::permissive())
@@ -134,6 +223,152 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "snapshot_version": state.snapshot.load().version,
         "active_tunnels": state.registry.active_count(),
     }))
+}
+
+async fn api_health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db_ok = state.store.health_ping().await.is_ok();
+    let feeds = state.checker.intel.status();
+    let feeds_loaded =
+        feeds.ipsum_entries > 0 || feeds.vpn_cidrs > 0 || feeds.datacenter_cidrs > 0;
+
+    let (http_status, status_str, ok) = if !db_ok {
+        (StatusCode::SERVICE_UNAVAILABLE, "unhealthy", false)
+    } else if !feeds_loaded {
+        (StatusCode::OK, "degraded", true)
+    } else {
+        (StatusCode::OK, "healthy", true)
+    };
+
+    (
+        http_status,
+        Json(serde_json::json!({
+            "ok": ok,
+            "status": status_str,
+            "service": APP_NAME,
+            "version": APP_VERSION,
+            "uptime_sec": state.started_at.elapsed().as_secs(),
+            "checks": {
+                "db": if db_ok { "ok" } else { "error" },
+                "dataplane": "ok",
+                "feeds": if feeds_loaded { "ok" } else { "degraded" },
+            }
+        })),
+    )
+}
+
+async fn api_version() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "git_sha": GIT_SHA,
+        "built_at": BUILT_AT,
+        "contract_version": CONTRACT_VERSION,
+        "modules": {
+            "server": APP_VERSION,
+            "ui": APP_VERSION,
+        }
+    }))
+}
+
+fn parse_latest_changelog_notes() -> (Vec<String>, Vec<String>, String) {
+    let mut notes_ru = Vec::new();
+    let mut notes_en = Vec::new();
+    let mut tech = Vec::new();
+    let mut in_latest = false;
+    let mut section = 0u8; // 1 = RU, 2 = EN, 3 = tech
+
+    for raw in EMBEDDED_CHANGELOG.lines() {
+        let line = raw.trim();
+        if line.starts_with("## [") {
+            if in_latest {
+                break;
+            }
+            in_latest = true;
+            section = 0;
+            continue;
+        }
+        if !in_latest {
+            continue;
+        }
+        if line.starts_with("### ") {
+            if line.contains("(RU)") {
+                section = 1;
+            } else if line.contains("(EN)") {
+                section = 2;
+            } else {
+                section = 3;
+            }
+            continue;
+        }
+        if let Some(item) = line.strip_prefix("- ") {
+            let clean = item.trim().to_string();
+            if clean.is_empty() {
+                continue;
+            }
+            match section {
+                1 => notes_ru.push(clean),
+                2 => notes_en.push(clean),
+                3 => tech.push(clean),
+                _ => {}
+            }
+        }
+    }
+
+    let technical_notes = if tech.is_empty() {
+        format!("commit {GIT_SHA} · contract v{CONTRACT_VERSION}")
+    } else {
+        format!("commit {GIT_SHA} · {}", tech.join(" · "))
+    };
+    (notes_ru, notes_en, technical_notes)
+}
+
+fn build_local_release_manifest() -> serde_json::Value {
+    let (notes_ru, notes_en, technical_notes) = parse_latest_changelog_notes();
+    serde_json::json!({
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "published_at": BUILT_AT,
+        "urgency": "normal",
+        "min_supported_version": APP_VERSION,
+        "title_ru": release_title_ru(APP_VERSION),
+        "title_en": format!("Update {APP_VERSION}"),
+        "release_notes_ru": notes_ru,
+        "release_notes_en": notes_en,
+        "technical_notes": technical_notes,
+        "platforms": {}
+    })
+}
+
+async fn api_releases_latest(State(state): State<AppState>) -> Json<serde_json::Value> {
+    if let Some(url) = state.releases_url.as_deref() {
+        {
+            let guard = state.cached_release.read().await;
+            if let Some((fetched_at, payload)) = guard.as_ref() {
+                if fetched_at.elapsed() < RELEASES_CACHE_TTL {
+                    return Json(payload.clone());
+                }
+            }
+        }
+
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            if let Ok(resp) = client.get(url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(payload) = resp.json::<serde_json::Value>().await {
+                        if payload.get("version").and_then(|v| v.as_str()).is_some() {
+                            let mut guard = state.cached_release.write().await;
+                            *guard = Some((Instant::now(), payload.clone()));
+                            return Json(payload);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Json(build_local_release_manifest())
 }
 
 async fn get_summary(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1065,8 +1300,44 @@ mod tests {
             ui_url: "http://127.0.0.1:8090".into(),
             proxy_bind_display: "127.0.0.1:1080".into(),
             locale: Arc::new(AtomicU8::new(TrayLocale::En as u8)),
+            started_at: Instant::now(),
+            releases_url: None,
+            cached_release: Arc::new(tokio::sync::RwLock::new(None)),
             shutdown: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn standard_health_version_releases_and_error_envelope() {
+        let state = make_test_state().await;
+
+        let (status, Json(health)) = api_health(State(state.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["service"], "proxy-manager");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(health["checks"]["db"], "ok");
+
+        let Json(ver) = api_version().await;
+        assert_eq!(ver["app"], "proxy-manager");
+        assert_eq!(ver["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ver["contract_version"], 1);
+        assert!(ver["git_sha"].as_str().is_some());
+
+        let Json(rel) = api_releases_latest(State(state)).await;
+        assert_eq!(rel["app"], "proxy-manager");
+        assert_eq!(rel["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(rel["urgency"], "normal");
+        assert!(!rel["release_notes_ru"].as_array().unwrap().is_empty());
+        assert!(!rel["release_notes_en"].as_array().unwrap().is_empty());
+
+        let scrubbed = scrub_secrets(
+            "failed via http://alice:s3cr3t@1.2.3.4:8080 with Bearer tok_999 and api_key=abc123",
+        );
+        assert!(!scrubbed.contains("s3cr3t"));
+        assert!(!scrubbed.contains("tok_999"));
+        assert!(!scrubbed.contains("abc123"));
+        assert!(scrubbed.contains("***@1.2.3.4:8080"));
     }
 
     #[tokio::test]

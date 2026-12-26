@@ -280,3 +280,33 @@ export interface ImportPreviewItem {
   label: string;
   tags: string[];
 }
+
+export interface VersionResponse {
+  app: string;
+  version: string;
+  git_sha: string;
+  built_at: string;
+  contract_version: number;
+  modules: Record<string, string>;
+}
+
+export interface ReleasePlatformAsset {
+  url: string;
+  sha256?: string;
+  signature?: string;
+  size_bytes?: number;
+}
+
+export interface ReleaseManifest {
+  app: string;
+  version: string;
+  published_at: string;
+  urgency: 'silent' | 'normal' | 'critical';
+  min_supported_version?: string | null;
+  title_ru?: string;
+  title_en?: string;
+  release_notes_ru?: string[];
+  release_notes_en?: string[];
+  technical_notes?: string;
+  platforms?: Record<string, ReleasePlatformAsset>;
+}

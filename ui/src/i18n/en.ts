@@ -647,6 +647,33 @@ export const en = {
   'settings.resetTableDesc': 'Restore default visible columns, sorting, and grouping.',
   'settings.resetTableBtn': 'Reset table layout',
   'settings.resetTableToast': 'Table layout reset to defaults',
+  'settings.aboutTitle': 'Version & Updates',
+  'settings.aboutVersionLabel': 'Current build',
+  'settings.aboutVersionMeta': 'Commit {sha} · built {date}',
+  'settings.checkUpdatesBtn': 'Check for updates',
+  'settings.checkingUpdatesBtn': 'Checking...',
+  'settings.upToDateBtn': 'Up to date',
+  'settings.updateCheckOfflineToast': 'Update server is unreachable right now',
+  'nav.versionCopyTitle': 'v{version} · commit {sha} · click to copy version info',
+  'nav.versionCopied': 'Copied',
+  'nav.spaUpdateReady': 'Version {version} ready · Reload',
+
+  // Update Dialog (UPD-04)
+  'update.title': 'Update {version} available',
+  'update.subtitle': 'Current: {current}',
+  'update.subtitleWithSize': 'Current: {current} · {size}',
+  'update.criticalNotice':
+    'This update is required to keep your configuration and API contract compatible.',
+  'update.whatsNew': "What's new",
+  'update.technicalDetails': 'Technical details',
+  'update.shaLabel': 'SHA-256 checksum',
+  'update.btnUpdate': 'Update',
+  'update.btnUpdateNow': 'Update now',
+  'update.btnRemindLater': 'Remind me later',
+  'update.btnSkipVersion': 'Skip version',
+  'update.btnDownloading': 'Opening update...',
+  'update.skippedToast': 'Skipped version {version}',
+  'update.snoozedToast': 'Will remind you on next launch',
 
   // Backend Alert Messages (structured codes + legacy fallback)
   'alertMsg.domain_banned_manual_ttl':

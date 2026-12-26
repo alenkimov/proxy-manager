@@ -654,6 +654,33 @@ export const ru = {
   'settings.resetTableDesc': 'Сбросить видимые колонки, сортировку и группировку к значениям по умолчанию.',
   'settings.resetTableBtn': 'Сбросить вид таблицы',
   'settings.resetTableToast': 'Вид таблицы сброшен по умолчанию',
+  'settings.aboutTitle': 'Версия и обновления',
+  'settings.aboutVersionLabel': 'Текущая сборка',
+  'settings.aboutVersionMeta': 'Коммит {sha} · собрано {date}',
+  'settings.checkUpdatesBtn': 'Проверить обновления',
+  'settings.checkingUpdatesBtn': 'Проверяем...',
+  'settings.upToDateBtn': 'У вас последняя версия',
+  'settings.updateCheckOfflineToast': 'Не удалось связаться с сервером обновлений',
+  'nav.versionCopyTitle': 'v{version} · коммит {sha} · нажмите, чтобы скопировать версию',
+  'nav.versionCopied': 'Скопировано',
+  'nav.spaUpdateReady': 'Доступна версия {version} · Обновить',
+
+  // Update Dialog (UPD-04)
+  'update.title': 'Доступно обновление {version}',
+  'update.subtitle': 'Текущая: {current}',
+  'update.subtitleWithSize': 'Текущая: {current} · {size}',
+  'update.criticalNotice':
+    'Это обязательное обновление для совместимости API и сохранности данных.',
+  'update.whatsNew': 'Что нового',
+  'update.technicalDetails': 'Технические детали',
+  'update.shaLabel': 'Контрольная сумма SHA-256',
+  'update.btnUpdate': 'Обновить',
+  'update.btnUpdateNow': 'Обновить сейчас',
+  'update.btnRemindLater': 'Напомнить позже',
+  'update.btnSkipVersion': 'Пропустить версию',
+  'update.btnDownloading': 'Запускаем обновление...',
+  'update.skippedToast': 'Версия {version} пропущена',
+  'update.snoozedToast': 'Напомним при следующем запуске',
 
   // Backend Alert Messages (structured codes + legacy fallback)
   'alertMsg.domain_banned_manual_ttl':

@@ -9,10 +9,13 @@ The Control Plane listens on `PM_BIND_UI` (default `http://127.0.0.1:8090`). All
 
 ## Complete Endpoint Reference
 
-### Health, Summary & Live Events
+### Health, Version, Releases & Live Events
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /healthz` | Liveness probe returning `status`, `proxy_bind`, `snapshot_version`, `active_tunnels`. |
+| `GET /api/health` / `GET /health` | Standard health check returning `ok`, `status` (`healthy \| degraded \| unhealthy`), `service`, `version`, `uptime_sec`, and `checks` (`db`, `dataplane`, `feeds`). Returns `503` if SQLite is unreachable. |
+| `GET /api/version` | Build metadata (`app`, `version` in CalVer `YYYY.M.N`, `git_sha`, `built_at`, `contract_version`, `modules`). |
+| `GET /api/releases/latest` | Standard release manifest (`version`, `urgency`, `release_notes_ru`, `release_notes_en`, `technical_notes`, `platforms`); supports `GET` and `HEAD`. |
+| `GET /healthz` | Legacy liveness probe returning `status`, `proxy_bind`, `snapshot_version`, `active_tunnels`. |
 | `GET /api/v1/summary` | Dashboard metrics (`DashboardSummary`), offline feed counts (`FeedsStatus`), `proxy_bind`, `ui_url`, and active `locale`. |
 | `GET /api/v1/events` | Server-Sent Events (SSE) stream emitting `check_progress`, `snapshot_updated`, `alert_created`, and `data_changed`. |
 | `GET /api/v1/activity?limit=100` | Audit & activity log (`limit` clamped `1..=500`; DB retains latest 2,000 events). |

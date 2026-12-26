@@ -481,7 +481,7 @@ export function ProvidersView({ summary, providers, onRefresh, onToast }: Props)
                                 <td className="mono">
                                   #{ord.order_id}
                                   {ord.tag && ord.tag.trim().toLowerCase() !== 'none' && (
-                                    <span className="pill" style={{ marginLeft: 6, fontSize: 10 }}>
+                                    <span className="pill" style={{ marginLeft: 6, fontSize: 11 }}>
                                       {ord.tag}
                                     </span>
                                   )}

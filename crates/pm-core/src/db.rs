@@ -179,6 +179,11 @@ impl Store {
         Ok(store)
     }
 
+    pub async fn health_ping(&self) -> Result<()> {
+        let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
     async fn ensure_default_project(&self) -> Result<()> {
         let existing: Option<(String,)> =
             sqlx::query_as("SELECT id FROM projects WHERE slug = 'default'")

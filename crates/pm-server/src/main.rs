@@ -23,9 +23,9 @@ use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -67,6 +67,10 @@ struct Cli {
     /// Maximum concurrent workers during bulk proxy checks
     #[arg(long, env = "PM_CHECK_CONCURRENCY", default_value_t = 32)]
     check_concurrency: usize,
+
+    /// Optional URL returning a standard UPD-01 latest.json release manifest
+    #[arg(long, env = "PM_RELEASES_URL")]
+    releases_url: Option<String>,
 }
 
 fn main() {
@@ -252,6 +256,9 @@ fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             ui_url: ui_url.clone(),
             proxy_bind_display: proxy_display.clone(),
             locale: Arc::new(AtomicU8::new(initial_locale as u8)),
+            started_at: Instant::now(),
+            releases_url: cli.releases_url.clone().filter(|s| !s.trim().is_empty()),
+            cached_release: Arc::new(RwLock::new(None)),
             shutdown: shutdown.clone(),
         };
 

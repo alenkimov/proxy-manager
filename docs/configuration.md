@@ -16,6 +16,7 @@
 | `--open-ui` | `PM_OPEN_UI` | `false` | Open the Web UI in the default browser on startup. |
 | `--allow-private-rotation` | `PM_ALLOW_PRIVATE_ROTATION` | `false` | Allow mobile rotation webhook URLs resolving to RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), or IPv6 ULA (`fc00::/7`) — e.g. a local 4G dongle. |
 | `--check-concurrency <N>` | `PM_CHECK_CONCURRENCY` | `32` | Maximum concurrent proxy check workers during bulk checks (clamped `1..=64`). |
+| `--releases-url <URL>` | `PM_RELEASES_URL` | *(unset)* | Optional URL serving a `latest.json` release manifest for `GET /api/releases/latest` (falls back silently to the embedded changelog manifest). |
 | *(env only)* | `PM_MASTER_KEY` | `<data_dir>/master.key` | Optional fixed AES-256-GCM master key (64 hex characters or 32-byte Base64). |
 | *(env only)* | `RUST_LOG` | `info,sqlx=warn` | Standard `tracing-subscriber` filter directive (e.g. `debug,pm_dataplane=trace`). |
 

@@ -1522,7 +1522,7 @@ export function ProxiesView({
                                         <span
                                           className="pill mono"
                                           style={{
-                                            fontSize: 10,
+                                            fontSize: 11,
                                             minWidth: 38,
                                             justifyContent: 'center',
                                           }}
@@ -1538,14 +1538,14 @@ export function ProxiesView({
                                           </span>
                                         )}
                                         {p.has_rotation_url && (
-                                          <span className="pill pill-blue" style={{ fontSize: 10 }}>
+                                          <span className="pill pill-blue" style={{ fontSize: 11 }}>
                                             mob
                                           </span>
                                         )}
                                         {p.provider_meta?.del_np && (
                                           <span
                                             className="pill pill-red"
-                                            style={{ fontSize: 10 }}
+                                            style={{ fontSize: 11 }}
                                             title={t('proxies.delNpTitle')}
                                           >
                                             del-np
@@ -1554,7 +1554,7 @@ export function ProxiesView({
                                         {p.provider_meta?.p0f_signature && (
                                           <span
                                             className="pill mono"
-                                            style={{ fontSize: 10 }}
+                                            style={{ fontSize: 11 }}
                                             title={t('proxies.p0fTitle', { sig: p.provider_meta.p0f_signature })}
                                           >
                                             {p.provider_meta.p0f_signature}
@@ -1728,7 +1728,7 @@ export function ProxiesView({
                                               ? 'pill-blue'
                                               : ''
                                           }`}
-                                          style={{ fontSize: 10 }}
+                                          style={{ fontSize: 11 }}
                                         >
                                           {ipTypeShort}
                                         </span>
@@ -1847,7 +1847,7 @@ export function ProxiesView({
                                         {badDomains.length > 2 && (
                                           <span
                                             className="muted mono"
-                                            style={{ fontSize: 10.5 }}
+                                            style={{ fontSize: 11 }}
                                             title={badDomains
                                               .slice(2)
                                               .map((d) => formatDomainPillTooltip(d, locale, t))
@@ -1882,7 +1882,7 @@ export function ProxiesView({
                                         {p.provider_meta?.auto_renewal && !p.provider_meta?.del_np && (
                                           <span
                                             className="muted"
-                                            style={{ fontSize: 10 }}
+                                            style={{ fontSize: 11 }}
                                             title={t('proxies.autoRenewTitle')}
                                           >
                                             {t('proxies.autoShort')}
@@ -3064,7 +3064,7 @@ function ProxyInspectorDrawer({
                     <div className="mono" style={{ fontSize: 12 }}>
                       {d.domain_key}
                     </div>
-                    <div className="mono muted" style={{ fontSize: 10.5 }}>
+                    <div className="mono muted" style={{ fontSize: 11 }}>
                       403:{d.l7_403_1h} · 429:{d.l7_429_1h} · 200:{d.l7_200_1h}
                     </div>
                   </div>

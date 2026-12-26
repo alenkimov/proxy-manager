@@ -10,12 +10,33 @@ import type {
   ProxyKind,
   ProxyProtocol,
   ProxyView,
+  ReleaseManifest,
   RevealedProxySecret,
   ShardXCachedState,
   SlotView,
   SummaryResponse,
   SwapPreviewItem,
+  VersionResponse,
 } from './types';
+
+async function rootFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiClientError(data?.error || `HTTP ${res.status}`, {
+      code: typeof data?.error_code === 'string' ? data.error_code : undefined,
+      params:
+        data?.error_params && typeof data.error_params === 'object'
+          ? (data.error_params as Record<string, unknown>)
+          : undefined,
+      status: res.status,
+    });
+  }
+  return data as T;
+}
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
@@ -193,4 +214,8 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ locale }),
     }),
+
+  // Standard cross-project version & release endpoints (VER-05, UPD-01)
+  getVersion: () => rootFetch<VersionResponse>('/api/version'),
+  getLatestRelease: () => rootFetch<ReleaseManifest>('/api/releases/latest'),
 };

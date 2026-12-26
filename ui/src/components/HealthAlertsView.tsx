@@ -155,14 +155,14 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               {prx.host}:{prx.port}
                             </span>
                             {a.domain_key && (
-                              <span className="pill mono" style={{ fontSize: 10.5 }}>
+                              <span className="pill mono" style={{ fontSize: 11 }}>
                                 {a.domain_key}
                               </span>
                             )}
                             {a.kind === 'domain_banned' && !stillBanned && (
                               <span
                                 className="pill pill-green"
-                                style={{ fontSize: 10 }}
+                                style={{ fontSize: 11 }}
                                 title={t('health.pauseExpiredTitle')}
                               >
                                 {t('health.pauseExpiredBadge')}

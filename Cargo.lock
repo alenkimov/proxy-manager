@@ -2292,7 +2292,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-checker"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "pm-core"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "pm-dataplane"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "pm-server"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2362,6 +2362,7 @@ dependencies = [
  "pm-checker",
  "pm-core",
  "pm-dataplane",
+ "reqwest",
  "rust-embed",
  "serde",
  "serde_json",

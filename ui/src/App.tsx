@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Check,
   Copy,
   Database,
   Hash,
   Layers,
+  RefreshCw,
   Server,
   Settings,
   Terminal,
@@ -15,8 +17,9 @@ import { IntegrationView } from './components/IntegrationView';
 import { PrismLogo } from './components/PrismLogo';
 import { ProvidersView } from './components/ProvidersView';
 import { ProxiesView } from './components/ProxiesView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type ManualUpdateCheckResult } from './components/SettingsView';
 import { SlotsView } from './components/SlotsView';
+import { UpdateDialog } from './components/UpdateDialog';
 import { localizeAlert, localizeApiError } from './i18n/backend';
 import { useI18n } from './i18n/context';
 import { formatBytes } from './i18n/format';
@@ -27,9 +30,19 @@ import type {
   ProjectView,
   ProviderView,
   ProxyView,
+  ReleaseManifest,
+  ReleasePlatformAsset,
   SlotView,
   SummaryResponse,
+  VersionResponse,
 } from './types';
+import {
+  AUTO_CHECK_INTERVAL_MS,
+  SNOOZE_DURATION_MS,
+  UPDATE_STORAGE_KEYS,
+  isUpdateAvailable,
+  shouldShowUpdateDialog,
+} from './utils/version';
 
 type Tab = 'proxies' | 'slots' | 'health' | 'integration' | 'providers' | 'settings';
 
@@ -127,6 +140,16 @@ export function App() {
   const [alerts, setAlerts] = useState<AlertView[]>([]);
   const [activity, setActivity] = useState<EventLogEntry[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const [toastPaused, setToastPaused] = useState(false);
+
+  const [versionInfo, setVersionInfo] = useState<VersionResponse | null>(null);
+  const [spaNewVersion, setSpaNewVersion] = useState<string | null>(null);
+  const [versionCopied, setVersionCopied] = useState(false);
+  const [updateDialog, setUpdateDialog] = useState<{
+    open: boolean;
+    manifest: ReleaseManifest | null;
+    critical: boolean;
+  }>({ open: false, manifest: null, critical: false });
 
   const [liveProgress, setLiveProgress] = useState<Record<string, CheckProgressEvent>>({});
   const [checkBanner, setCheckBanner] = useState<{ completed: number; total: number } | null>(null);
@@ -138,10 +161,131 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || toastPaused) return;
     const timer = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(timer);
-  }, [toast]);
+  }, [toast, toastPaused]);
+
+  const checkServerVersion = useCallback(async () => {
+    try {
+      const info = await api.getVersion();
+      setVersionInfo(info);
+      if (isUpdateAvailable(__APP_VERSION__, info.version)) {
+        setSpaNewVersion(info.version);
+      }
+    } catch {
+      // UPD-07: never surface offline version check errors to operator
+    }
+  }, []);
+
+  const checkReleases = useCallback(
+    async (manual: boolean): Promise<ManualUpdateCheckResult> => {
+      const now = Date.now();
+      let skipped: string | null = null;
+      let snoozeUntil: number | null = null;
+      let lastChecked: number | null = null;
+      try {
+        skipped = localStorage.getItem(UPDATE_STORAGE_KEYS.skippedVersion);
+        const rawSnooze = localStorage.getItem(UPDATE_STORAGE_KEYS.snoozeUntil);
+        snoozeUntil = rawSnooze ? Number(rawSnooze) : null;
+        const rawLast = localStorage.getItem(UPDATE_STORAGE_KEYS.lastCheckedAt);
+        lastChecked = rawLast ? Number(rawLast) : null;
+      } catch {
+        // ignore storage restrictions
+      }
+
+      if (!manual && lastChecked != null && now - lastChecked < AUTO_CHECK_INTERVAL_MS) {
+        return 'up_to_date';
+      }
+
+      try {
+        const manifest = await api.getLatestRelease();
+        try {
+          localStorage.setItem(UPDATE_STORAGE_KEYS.lastCheckedAt, String(now));
+        } catch {
+          // ignore
+        }
+        const current = versionInfo?.version ?? __APP_VERSION__;
+        const decision = shouldShowUpdateDialog({
+          currentVersion: current,
+          latestVersion: manifest.version,
+          urgency: manifest.urgency,
+          minSupportedVersion: manifest.min_supported_version,
+          skippedVersion: skipped,
+          snoozeUntilMs: snoozeUntil,
+          nowMs: now,
+          manual,
+        });
+        if (decision.show) {
+          setUpdateDialog({ open: true, manifest, critical: decision.critical });
+          return 'update_found';
+        }
+        return 'up_to_date';
+      } catch {
+        return 'offline';
+      }
+    },
+    [versionInfo?.version]
+  );
+
+  // UPD-05 #4: silent SPA freshness check every 5 min and on tab return.
+  useEffect(() => {
+    void checkServerVersion();
+    void checkReleases(false);
+    const interval = setInterval(() => void checkServerVersion(), 5 * 60 * 1000);
+    const onVisibility = () => {
+      if (!document.hidden) void checkServerVersion();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [checkServerVersion, checkReleases]);
+
+  const handleApplyUpdate = useCallback((asset: ReleasePlatformAsset | null) => {
+    if (asset?.url) {
+      window.open(asset.url, '_blank', 'noopener,noreferrer');
+      setUpdateDialog((prev) => ({ ...prev, open: false }));
+      return;
+    }
+    window.location.reload();
+  }, []);
+
+  const handleRemindLater = useCallback(() => {
+    try {
+      localStorage.setItem(
+        UPDATE_STORAGE_KEYS.snoozeUntil,
+        String(Date.now() + SNOOZE_DURATION_MS)
+      );
+    } catch {
+      // ignore
+    }
+    setUpdateDialog((prev) => ({ ...prev, open: false }));
+    showToast(tRef.current('update.snoozedToast'));
+  }, [showToast]);
+
+  const handleSkipVersion = useCallback(
+    (ver: string) => {
+      try {
+        localStorage.setItem(UPDATE_STORAGE_KEYS.skippedVersion, ver);
+      } catch {
+        // ignore
+      }
+      setUpdateDialog((prev) => ({ ...prev, open: false }));
+      showToast(tRef.current('update.skippedToast', { version: ver }));
+    },
+    [showToast]
+  );
+
+  const handleCopyVersion = useCallback(() => {
+    const ver = versionInfo?.version ?? __APP_VERSION__;
+    const sha = versionInfo?.git_sha ?? 'local';
+    const platform = typeof navigator !== 'undefined' ? navigator.platform || 'web' : 'web';
+    navigator.clipboard.writeText(`proxy-manager v${ver} (${sha}, ${platform})`);
+    setVersionCopied(true);
+    setTimeout(() => setVersionCopied(false), 1500);
+  }, [versionInfo]);
 
   // Uses tRef so switching language never re-fetches or drops SSE connections.
   const refreshAll = useCallback(async () => {
@@ -271,7 +415,6 @@ export function App() {
         <div className="sidebar-brand">
           <PrismLogo size={22} />
           <span className="sidebar-brand-title">proxy-manager</span>
-          <span className="sidebar-brand-ver mono">v0.1</span>
         </div>
 
         <nav className="sidebar-section" aria-label={t('nav.ariaLabel')}>
@@ -385,6 +528,24 @@ export function App() {
               </strong>
             </span>
           </div>
+          <button
+            type="button"
+            className="sidebar-version-btn mono"
+            title={t('nav.versionCopyTitle', {
+              version: versionInfo?.version ?? __APP_VERSION__,
+              sha: versionInfo?.git_sha ?? 'local',
+            })}
+            onClick={handleCopyVersion}
+          >
+            {versionCopied ? (
+              <>
+                <Check size={11} style={{ color: 'var(--green)' }} />
+                <span>{t('nav.versionCopied')}</span>
+              </>
+            ) : (
+              <span>v{versionInfo?.version ?? __APP_VERSION__}</span>
+            )}
+          </button>
         </div>
       </aside>
 
@@ -436,14 +597,47 @@ export function App() {
             onToast={showToast}
           />
         )}
-        {tab === 'settings' && <SettingsView onToast={showToast} />}
+        {tab === 'settings' && (
+          <SettingsView
+            versionInfo={versionInfo}
+            onCheckUpdates={() => checkReleases(true)}
+            onToast={showToast}
+          />
+        )}
       </main>
 
+      {spaNewVersion && !toast && (
+        <button
+          type="button"
+          className="status-pill status-pill-action"
+          onClick={() => window.location.reload()}
+        >
+          <RefreshCw size={12} />
+          <span>{t('nav.spaUpdateReady', { version: spaNewVersion })}</span>
+        </button>
+      )}
+
       {toast && (
-        <div role="status" aria-live="polite" className="toast">
+        <div
+          role="status"
+          aria-live="polite"
+          className="status-pill"
+          onMouseEnter={() => setToastPaused(true)}
+          onMouseLeave={() => setToastPaused(false)}
+        >
           {toast}
         </div>
       )}
+
+      <UpdateDialog
+        open={updateDialog.open}
+        currentVersion={versionInfo?.version ?? __APP_VERSION__}
+        manifest={updateDialog.manifest}
+        critical={updateDialog.critical}
+        onUpdate={handleApplyUpdate}
+        onRemindLater={handleRemindLater}
+        onSkipVersion={handleSkipVersion}
+      />
     </div>
   );
 }

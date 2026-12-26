@@ -12,7 +12,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use tokio::sync::{broadcast, mpsc};
+use std::time::Instant;
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -47,6 +48,9 @@ pub struct AppState {
     pub ui_url: String,
     pub proxy_bind_display: String,
     pub locale: Arc<AtomicU8>,
+    pub started_at: Instant,
+    pub releases_url: Option<String>,
+    pub cached_release: Arc<RwLock<Option<(Instant, serde_json::Value)>>>,
     pub shutdown: CancellationToken,
 }
 

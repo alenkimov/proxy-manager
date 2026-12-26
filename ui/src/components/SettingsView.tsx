@@ -1,13 +1,28 @@
-import { Globe, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Globe, RefreshCw, RotateCcw, SlidersHorizontal, Tag } from 'lucide-react';
 import { createTranslator, type Locale } from '../i18n';
 import { useI18n } from '../i18n/context';
+import { formatDate } from '../i18n/format';
+import type { VersionResponse } from '../types';
+
+export type ManualUpdateCheckResult = 'up_to_date' | 'update_found' | 'offline';
 
 interface Props {
+  versionInfo: VersionResponse | null;
+  onCheckUpdates: () => Promise<ManualUpdateCheckResult>;
   onToast: (msg: string) => void;
 }
 
-export function SettingsView({ onToast }: Props) {
+export function SettingsView({ versionInfo, onCheckUpdates, onToast }: Props) {
   const { locale, setLocale, t } = useI18n();
+  const [checkState, setCheckState] = useState<'idle' | 'checking' | 'up_to_date'>('idle');
+  const morphTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (morphTimerRef.current) clearTimeout(morphTimerRef.current);
+    };
+  }, []);
 
   const handleSelectLocale = (next: Locale) => {
     if (next === locale) return;
@@ -26,6 +41,26 @@ export function SettingsView({ onToast }: Props) {
     }
     onToast(t('settings.resetTableToast'));
   };
+
+  const handleManualUpdateCheck = async () => {
+    if (checkState === 'checking') return;
+    setCheckState('checking');
+    const result = await onCheckUpdates();
+    if (result === 'up_to_date') {
+      setCheckState('up_to_date');
+      if (morphTimerRef.current) clearTimeout(morphTimerRef.current);
+      morphTimerRef.current = setTimeout(() => setCheckState('idle'), 1500);
+    } else {
+      setCheckState('idle');
+      if (result === 'offline') {
+        onToast(t('settings.updateCheckOfflineToast'));
+      }
+    }
+  };
+
+  const currentVersion = versionInfo?.version ?? __APP_VERSION__;
+  const gitSha = versionInfo?.git_sha ?? 'local';
+  const builtDate = versionInfo?.built_at ? formatDate(versionInfo.built_at, locale) : '—';
 
   return (
     <>
@@ -134,6 +169,56 @@ export function SettingsView({ onToast }: Props) {
               </div>
               <button type="button" className="btn btn-xs" onClick={handleResetTableLayout}>
                 <RotateCcw size={11} /> {t('settings.resetTableBtn')}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="surface-card">
+          <div className="surface-card-head">
+            <div className="row-flex" style={{ gap: 8 }}>
+              <Tag size={14} className="sec" />
+              <strong style={{ fontSize: 12.5 }}>{t('settings.aboutTitle')}</strong>
+            </div>
+            <span className="mono muted" style={{ fontSize: 11 }}>
+              v{currentVersion}
+            </span>
+          </div>
+          <div className="surface-card-body">
+            <div
+              className="row-flex"
+              style={{ justifyContent: 'space-between', alignItems: 'center', gap: 16 }}
+            >
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13 }}>
+                  {t('settings.aboutVersionLabel')}: <span className="mono">v{currentVersion}</span>
+                </div>
+                <div className="muted mono" style={{ fontSize: 12, marginTop: 2 }}>
+                  {t('settings.aboutVersionMeta', { sha: gitSha, date: builtDate })}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={checkState === 'checking'}
+                onClick={handleManualUpdateCheck}
+                data-testid="check-updates-btn"
+              >
+                {checkState === 'up_to_date' ? (
+                  <>
+                    <Check size={12} style={{ color: 'var(--green)' }} /> {t('settings.upToDateBtn')}
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw
+                      size={11}
+                      className={checkState === 'checking' ? 'pm-spin' : undefined}
+                    />{' '}
+                    {checkState === 'checking'
+                      ? t('settings.checkingUpdatesBtn')
+                      : t('settings.checkUpdatesBtn')}
+                  </>
+                )}
               </button>
             </div>
           </div>

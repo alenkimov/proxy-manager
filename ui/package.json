@@ -1,12 +1,13 @@
 {
   "name": "proxy-manager-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "2026.12.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node --test tests/i18n.test.ts",
+    "check:ui": "node ../scripts/check-ui-standards.mjs",
+    "test": "node --test tests/i18n.test.ts tests/version.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {
