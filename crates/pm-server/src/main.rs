@@ -91,12 +91,15 @@ fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
     }
-    // Preserve existing local data folder next to executable or current working directory.
+    // Check executable directory and up to 2 parents (e.g. target/release -> repo root)
+    // so Windows autostart (which runs with CWD = System32) finds an existing local data/ DB.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            let candidate = exe_dir.join("data");
-            if candidate.join("proxy_manager.db").exists() {
-                return candidate;
+            for ancestor in exe_dir.ancestors().take(3) {
+                let candidate = ancestor.join("data");
+                if candidate.join("proxy_manager.db").exists() {
+                    return candidate;
+                }
             }
         }
     }

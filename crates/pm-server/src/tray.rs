@@ -25,43 +25,74 @@ pub mod platform {
     pub fn run_tray_loop(state: AppState, cp_handle: Handle, shutdown: CancellationToken) {
         let ui_url = state.ui_url.clone();
         let mut active_locale = state.current_locale();
-        let tr = strings(active_locale);
-        let menu = Menu::new();
-        let item_open = MenuItem::new(tr.open_ui, true, None);
-        let item_status = MenuItem::new(
-            format!("{}: {}", tr.proxy_prefix, state.proxy_bind_display),
-            false,
-            None,
-        );
-        let item_check = MenuItem::new(tr.check_all, true, None);
-        let item_autostart =
-            CheckMenuItem::new(tr.autostart, true, is_autostart_enabled(), None);
-        let item_quit = MenuItem::new(tr.quit, true, None);
-
-        let _ = menu.append(&item_open);
-        let _ = menu.append(&item_status);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_check);
-        let _ = menu.append(&item_autostart);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_quit);
-
         let normal_icon = make_prism_tray_icon(TrayBadge::None);
         let warn_icon = make_prism_tray_icon(TrayBadge::Warning);
         let crit_icon = make_prism_tray_icon(TrayBadge::Critical);
 
-        let tray = match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(format!("proxy-manager — {}", ui_url))
-            .with_icon(normal_icon.clone())
-            .build()
-        {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(error = %e, "Failed to create Windows tray icon; falling back to headless wait");
-                cp_handle.block_on(shutdown.cancelled());
+        // On Windows logon, Explorer's taskbar notification area can take a few seconds to appear;
+        // retry up to 30s before falling back to headless wait.
+        let mut built: Option<(
+            tray_icon::TrayIcon,
+            MenuItem,
+            MenuItem,
+            MenuItem,
+            CheckMenuItem,
+            MenuItem,
+        )> = None;
+
+        for attempt in 1..=30 {
+            if shutdown.is_cancelled() {
                 return;
             }
+            let tr = strings(active_locale);
+            let menu = Menu::new();
+            let item_open = MenuItem::new(tr.open_ui, true, None);
+            let item_status = MenuItem::new(
+                format!("{}: {}", tr.proxy_prefix, state.proxy_bind_display),
+                false,
+                None,
+            );
+            let item_check = MenuItem::new(tr.check_all, true, None);
+            let item_autostart =
+                CheckMenuItem::new(tr.autostart, true, is_autostart_enabled(), None);
+            let item_quit = MenuItem::new(tr.quit, true, None);
+
+            let _ = menu.append(&item_open);
+            let _ = menu.append(&item_status);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item_check);
+            let _ = menu.append(&item_autostart);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item_quit);
+
+            match TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip(format!("proxy-manager — {}", ui_url))
+                .with_icon(normal_icon.clone())
+                .build()
+            {
+                Ok(t) => {
+                    if attempt > 1 {
+                        info!(attempt, "Windows tray icon initialized after taskbar became ready");
+                    }
+                    built = Some((t, item_open, item_status, item_check, item_autostart, item_quit));
+                    break;
+                }
+                Err(e) => {
+                    if attempt == 1 || attempt == 30 {
+                        warn!(attempt, error = %e, "Windows tray icon creation failed");
+                    }
+                    if attempt < 30 {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        }
+
+        let Some((tray, item_open, item_status, item_check, item_autostart, item_quit)) = built else {
+            warn!("Failed to create Windows tray icon after 30s; falling back to headless wait");
+            cp_handle.block_on(shutdown.cancelled());
+            return;
         };
 
         let open_id = item_open.id().clone();
