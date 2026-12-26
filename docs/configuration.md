@@ -21,11 +21,10 @@
 | *(env only)* | `RUST_LOG` | `info,sqlx=warn` | Standard `tracing-subscriber` filter directive (e.g. `debug,pm_dataplane=trace`). |
 
 ### \*`--data-dir` Auto-Resolution Order
-When neither `--data-dir` nor `PM_DATA_DIR` is specified, `proxy-manager` checks in order:
-1. `<executable_dir>/data` — if `proxy_manager.db` already exists there.
-2. `./data` — if `proxy_manager.db` already exists there.
-3. `%LOCALAPPDATA%\proxy-manager` — on Windows (so double-clicking or Windows autostart always uses a writable folder).
-4. `./data` — on Linux/macOS.
+When neither `--data-dir` nor `PM_DATA_DIR` is specified, `proxy-manager` resolves deterministically without depending on the current working directory (and never creates `data/` inside Cargo `target/debug` or `target/release`):
+1. If running from a Cargo `target/` build directory, `<workspace_root>/data` — if `proxy_manager.db` already exists there.
+2. Otherwise (standalone installed binary), `<executable_dir>/data` — if `proxy_manager.db` already exists there.
+3. `%LOCALAPPDATA%\proxy-manager` on Windows, or `$XDG_DATA_HOME/proxy-manager` (`~/.local/share/proxy-manager`) on Linux/macOS.
 
 ---
 

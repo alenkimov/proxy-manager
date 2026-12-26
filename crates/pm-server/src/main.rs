@@ -87,35 +87,85 @@ fn main() {
     }
 }
 
+fn find_cargo_workspace_root(exe_dir: &Path) -> Option<PathBuf> {
+    // Detect Cargo output layouts: target/, target/<profile>/, target/<triple>/<profile>/
+    for ancestor in exe_dir.ancestors().take(3) {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
 fn resolve_data_dir(explicit: Option<PathBuf>) -> PathBuf {
+    let exe_path = std::env::current_exe().ok();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_data_dir_from(
+        explicit,
+        exe_path.as_deref(),
+        local_app_data.as_deref(),
+        xdg_data_home.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+fn resolve_data_dir_from(
+    explicit: Option<PathBuf>,
+    exe_path: Option<&Path>,
+    local_app_data: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
     }
-    // Check executable directory and up to 2 parents (e.g. target/release -> repo root)
-    // so Windows autostart (which runs with CWD = System32) finds an existing local data/ DB.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for ancestor in exe_dir.ancestors().take(3) {
-                let candidate = ancestor.join("data");
-                if candidate.join("proxy_manager.db").exists() {
-                    return candidate;
-                }
+
+    // Never resolve relative to CWD and never store data/ inside Cargo target/ folders.
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        if let Some(repo_root) = find_cargo_workspace_root(exe_dir) {
+            let repo_data = repo_root.join("data");
+            if repo_data.join("proxy_manager.db").exists() {
+                return repo_data;
+            }
+        } else {
+            let portable = exe_dir.join("data");
+            if portable.join("proxy_manager.db").exists() {
+                return portable;
             }
         }
     }
-    let cwd_data = PathBuf::from("./data");
-    if cwd_data.join("proxy_manager.db").exists() {
-        return cwd_data;
-    }
-    // On Windows, default to %LOCALAPPDATA%\proxy-manager so double-click / autostart from System32 always works.
+
     #[cfg(windows)]
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local_app_data.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("proxy-manager");
+    if let Some(base) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
+        return base.join("proxy-manager");
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+            return xdg.join("proxy-manager");
+        }
+        if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return home.join(".local").join("share").join("proxy-manager");
         }
     }
-    cwd_data
+
+    let _ = (local_app_data, xdg_data_home, home_dir);
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        if let Some(repo_root) = find_cargo_workspace_root(exe_dir) {
+            return repo_root.join("data");
+        }
+        return exe_dir.join("data");
+    }
+
+    std::env::temp_dir().join("proxy-manager")
 }
 
 fn init_logging(data_dir: &Path, headless: bool) {
@@ -360,4 +410,54 @@ fn show_fatal_error(err: &anyhow::Error, log_path: &Path, headless: bool) {
     }
     #[cfg(not(windows))]
     let _ = headless;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_data_dir_ignores_target_release_and_cwd() {
+        let root = std::env::temp_dir().join(format!("pm_data_dir_test_{}", std::process::id()));
+        let target_release = root.join("target").join("release");
+        let stale_target_data = target_release.join("data");
+        let repo_data = root.join("data");
+        let local_app = root.join("local_app_data");
+        let exe = target_release.join("proxy-manager.exe");
+
+        std::fs::create_dir_all(&stale_target_data).unwrap();
+        std::fs::write(stale_target_data.join("proxy_manager.db"), b"stale").unwrap();
+
+        // Even if a stale DB exists inside target/release/data, it must NEVER be selected.
+        let without_repo_db = resolve_data_dir_from(
+            None,
+            Some(&exe),
+            Some(&local_app),
+            Some(&local_app),
+            Some(&local_app),
+        );
+        assert_ne!(without_repo_db, stale_target_data);
+        assert_eq!(without_repo_db, local_app.join("proxy-manager"));
+
+        // Once <repo>/data/proxy_manager.db exists, running from target/release picks <repo>/data.
+        std::fs::create_dir_all(&repo_data).unwrap();
+        std::fs::write(repo_data.join("proxy_manager.db"), b"real").unwrap();
+        let with_repo_db = resolve_data_dir_from(
+            None,
+            Some(&exe),
+            Some(&local_app),
+            Some(&local_app),
+            Some(&local_app),
+        );
+        assert_eq!(with_repo_db, repo_data);
+
+        // Explicit --data-dir always wins.
+        let explicit = root.join("custom");
+        assert_eq!(
+            resolve_data_dir_from(Some(explicit.clone()), Some(&exe), Some(&local_app), None, None),
+            explicit
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
