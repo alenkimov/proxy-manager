@@ -32,7 +32,8 @@ if (pkg.version !== ver) {
 console.log(`  OK: VERSION = Cargo.toml = ui/package.json = ${ver}`);
 ' "$VER"
 
-echo "[2/6] Running UI standards & AI-slop gate (VG-04, DS-22, PORT-04)..."
+echo "[2/6] Running UI standards, R-047 SLOC ratchet & AI-slop gate (VG-02, VG-04, DS-22, PORT-04)..."
+node scripts/check-sloc.mjs --root . --include crates --include ui/src --baseline scripts/sloc-baseline.json --quiet-warnings
 (cd ui && npm run check:ui)
 
 echo "[3/6] Building UI (tsc -b && vite build) and running UI tests (VG-02, VG-05)..."

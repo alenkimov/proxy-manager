@@ -30,7 +30,9 @@ try {
     }
     Write-Host "  OK: VERSION = Cargo.toml = ui/package.json = $ver"
 
-    Write-Host "[2/6] Running UI standards & AI-slop gate (VG-04, DS-22, PORT-04)..."
+    Write-Host "[2/6] Running UI standards, R-047 SLOC ratchet & AI-slop gate (VG-02, VG-04, DS-22, PORT-04)..."
+    node scripts/check-sloc.mjs --root . --include crates --include ui/src --baseline scripts/sloc-baseline.json --quiet-warnings
+    if ($LASTEXITCODE -ne 0) { Fail "check-sloc (R-047) failed" }
     Push-Location (Join-Path $RepoRoot 'ui')
     npm run check:ui
     if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "npm run check:ui failed" }
