@@ -2,9 +2,9 @@ use crate::tray_i18n::TrayLocale;
 use arc_swap::ArcSwap;
 use chrono::{Duration, Utc};
 use dashmap::DashSet;
-use pm_checker::shardx::{ShardXClient, ShardXCachedState};
+use pm_checker::shardx::{ShardXCachedState, ShardXClient};
 use pm_checker::{CheckTier, CheckerService, ProxyCheckProgress};
-use pm_core::db::{ProviderSyncReport, Store};
+use pm_core::db::{AlertInput, ProviderSyncReport, Store};
 use pm_core::models::{AlertSeverity, DashboardSummary, ProxyStatus, TelemetryEventInput};
 use pm_core::snapshot::RoutingSnapshot;
 use pm_dataplane::{ActiveTunnelRegistry, DataPlaneEvent, DataPlaneMetrics};
@@ -21,7 +21,9 @@ use tracing::{info, warn};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SseMessage {
     CheckProgress(ProxyCheckProgress),
-    SnapshotUpdated { version: u64 },
+    SnapshotUpdated {
+        version: u64,
+    },
     AlertCreated {
         kind: String,
         message: String,
@@ -30,7 +32,9 @@ pub enum SseMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         message_params: Option<serde_json::Value>,
     },
-    DataChanged { resource: String },
+    DataChanged {
+        resource: String,
+    },
 }
 
 #[derive(Clone)]
@@ -66,7 +70,10 @@ impl AppState {
         let ver = self.snapshot_ver.fetch_add(1, Ordering::SeqCst) + 1;
         let compiled = self.store.compile_routing_snapshot(ver).await?;
         self.snapshot.store(Arc::new(compiled));
-        let _ = self.sse_tx.send(SseMessage::SnapshotUpdated { version: ver });
+        // 0 subscribers is normal; SSE send errors are expected when no UI tab is open.
+        let _ = self
+            .sse_tx
+            .send(SseMessage::SnapshotUpdated { version: ver });
         Ok(ver)
     }
 
@@ -116,7 +123,9 @@ impl AppState {
             for id in ids_for_cleanup {
                 st.in_flight_checks.remove(&id);
             }
-            let _ = st.reload_snapshot().await;
+            if let Err(e) = st.reload_snapshot().await {
+                warn!(error = %e, "failed to reload routing snapshot after bulk check");
+            }
             st.notify_change("proxies");
         });
 
@@ -148,10 +157,11 @@ impl AppState {
                 ProxyStatus::PaymentRequired | ProxyStatus::Expired => dead_or_pay += 1,
                 _ => {}
             }
-            if let Some(exp) = p.expires_at {
-                if exp > now && (exp - now) <= Duration::hours(72) {
-                    expiring_72h += 1;
-                }
+            if let Some(exp) = p.expires_at
+                && exp > now
+                && (exp - now) <= Duration::hours(72)
+            {
+                expiring_72h += 1;
             }
         }
 
@@ -176,20 +186,26 @@ impl AppState {
         })
     }
 
-    pub async fn refresh_feeds_and_recompute(&self) -> anyhow::Result<pm_checker::intel::FeedsStatus> {
+    pub async fn refresh_feeds_and_recompute(
+        &self,
+    ) -> anyhow::Result<pm_checker::intel::FeedsStatus> {
         let status = self.checker.intel.refresh_offline_feeds().await?;
         // Instantly recompute offline purity & ip_type for all proxies that already have an exit_ip!
         if let Ok(proxies) = self.store.list_proxies().await {
             for p in proxies {
-                if let Some(mut intel) = p.intel {
-                    if intel.exit_ip.is_some() {
-                        self.checker.intel.enrich_existing_intel(&mut intel);
-                        let _ = self.store.upsert_proxy_intel(&p.id, &intel).await;
+                if let Some(mut intel) = p.intel
+                    && intel.exit_ip.is_some()
+                {
+                    self.checker.intel.enrich_existing_intel(&mut intel);
+                    if let Err(e) = self.store.upsert_proxy_intel(&p.id, &intel).await {
+                        warn!(proxy_id = %p.id, error = %e, "failed to persist enriched proxy intel");
                     }
                 }
             }
         }
-        let _ = self.reload_snapshot().await;
+        if let Err(e) = self.reload_snapshot().await {
+            warn!(error = %e, "failed to reload routing snapshot after feed refresh");
+        }
         self.notify_change("proxies");
         self.notify_change("feeds");
         Ok(status)
@@ -215,17 +231,19 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("ShardX API key is not configured"))?;
 
         let client = ShardXClient::new(secret.api_key, secret.preferred_protocol)?;
-        let (cached, items) = client.fetch_full_sync(&provider.name).await?;
+        let batch = client.fetch_full_sync(&provider.name).await?;
 
         let report = self
             .store
-            .sync_provider_proxies(provider_id, &items, 4)
+            .sync_provider_proxies(provider_id, &batch.items, 4, &batch.failed_order_ids)
             .await?;
 
-        let cache_json = serde_json::to_value(&cached)?;
+        let cache_json = serde_json::to_value(&batch.state)?;
         self.store
             .update_provider_sync_cache(provider_id, &cache_json)
             .await?;
+
+        let cached = batch.state;
 
         // Alert ONLY if wallet balance cannot cover auto-renewals actually due within the next 72 hours!
         // Respects recent Ack (24h snooze) and auto-resolves once balance is sufficient or nothing is due soon.
@@ -247,16 +265,10 @@ impl AppState {
             });
             if let Ok((_, true)) = self
                 .store
-                .create_alert_dedup_i18n(
-                    "low_balance",
-                    AlertSeverity::Warning,
-                    None,
-                    None,
-                    Some("shardx"),
-                    &msg,
-                    Some("alert.low_balance_shardx"),
-                    Some(&params),
-                    24,
+                .create_alert_dedup(
+                    AlertInput::new("low_balance", AlertSeverity::Warning, &msg)
+                        .with_domain("shardx")
+                        .with_i18n("alert.low_balance_shardx", params.clone()),
                 )
                 .await
             {
@@ -267,23 +279,23 @@ impl AppState {
                     message_params: Some(params),
                 });
             }
-        } else {
-            let _ = self
-                .store
-                .resolve_alerts_by_kind("low_balance", Some("shardx"))
-                .await;
+        } else if let Err(e) = self
+            .store
+            .resolve_alerts_by_kind("low_balance", Some("shardx"))
+            .await
+        {
+            warn!(error = %e, "failed to auto-resolve ShardX low_balance alerts");
         }
 
-        let _ = self.reload_snapshot().await;
+        if let Err(e) = self.reload_snapshot().await {
+            warn!(error = %e, "failed to reload routing snapshot after ShardX sync");
+        }
         self.notify_change("providers");
         self.notify_change("proxies");
 
         if auto_check_new && !report.new_proxy_ids.is_empty() {
-            let _ = self.start_check_job(
-                report.new_proxy_ids.clone(),
-                CheckTier::Tier1Intel,
-                vec![],
-            );
+            let _ =
+                self.start_check_job(report.new_proxy_ids.clone(), CheckTier::Tier1Intel, vec![]);
         }
 
         Ok((cached, report))
@@ -294,16 +306,16 @@ impl AppState {
             DataPlaneEvent::UpstreamSuccess {
                 proxy_id,
                 domain_key,
-            } => {
-                match self.store.record_l4_success(&proxy_id, &domain_key).await {
-                    Ok(true) => {
-                        let _ = self.reload_snapshot().await;
-                        self.notify_change("proxies");
+            } => match self.store.record_l4_success(&proxy_id, &domain_key).await {
+                Ok(true) => {
+                    if let Err(e) = self.reload_snapshot().await {
+                        warn!(error = %e, "failed to reload routing snapshot after L4 recovery");
                     }
-                    Ok(false) => {}
-                    Err(e) => warn!(error = %e, "failed to record L4 recovery"),
+                    self.notify_change("proxies");
                 }
-            }
+                Ok(false) => {}
+                Err(e) => warn!(error = %e, "failed to record L4 recovery"),
+            },
             DataPlaneEvent::UpstreamFailure {
                 proxy_id,
                 domain_key,
@@ -317,7 +329,9 @@ impl AppState {
                 {
                     warn!(error = %e, "failed to persist L4 failure");
                 } else {
-                    let _ = self.reload_snapshot().await;
+                    if let Err(e) = self.reload_snapshot().await {
+                        warn!(error = %e, "failed to reload routing snapshot after L4 failure");
+                    }
                     self.notify_change("proxies");
                 }
             }
@@ -336,7 +350,7 @@ impl AppState {
                 );
                 if let Some(ref sid) = slot_id {
                     let expires_at = Some(pm_core::health::default_preflight_override_expires_at());
-                    let _ = self
+                    if let Err(e) = self
                         .store
                         .upsert_slot_domain_override(
                             sid,
@@ -345,8 +359,13 @@ impl AppState {
                             "preflight_failover",
                             expires_at,
                         )
-                        .await;
-                    let _ = self.reload_snapshot().await;
+                        .await
+                    {
+                        warn!(slot_id = %sid, domain = %domain_key, error = %e, "failed to persist preflight failover override");
+                    }
+                    if let Err(e) = self.reload_snapshot().await {
+                        warn!(error = %e, "failed to reload routing snapshot after preflight failover");
+                    }
                 }
             }
             DataPlaneEvent::DomainCollision {
@@ -365,16 +384,12 @@ impl AppState {
                 });
                 if let Ok((_, true)) = self
                     .store
-                    .create_alert_dedup_i18n(
-                        "domain_collision",
-                        AlertSeverity::Warning,
-                        Some(&proxy_id),
-                        slot_id.as_deref(),
-                        Some(&domain_key),
-                        &msg,
-                        Some("alert.domain_collision"),
-                        Some(&params),
-                        24,
+                    .create_alert_dedup(
+                        AlertInput::new("domain_collision", AlertSeverity::Warning, &msg)
+                            .with_proxy(&proxy_id)
+                            .with_domain(&domain_key)
+                            .with_i18n("alert.domain_collision", params.clone())
+                            .with_slot_opt(slot_id.as_deref()),
                     )
                     .await
                 {
@@ -391,10 +406,13 @@ impl AppState {
                 bytes_in,
                 bytes_out,
             } => {
-                let _ = self
+                if let Err(e) = self
                     .store
                     .add_proxy_traffic(&proxy_id, bytes_in, bytes_out)
-                    .await;
+                    .await
+                {
+                    warn!(proxy_id = %proxy_id, error = %e, "failed to persist proxy traffic counters");
+                }
             }
             DataPlaneEvent::TunnelError {
                 proxy_id,
@@ -421,7 +439,9 @@ impl AppState {
         tokio::spawn(async move {
             let st = state_feeds.checker.intel.status();
             if st.ipsum_entries == 0 && st.vpn_cidrs == 0 && st.datacenter_cidrs == 0 {
-                info!("Offline IP purity feeds empty — fetching stamparm/ipsum + X4BNet in background...");
+                info!(
+                    "Offline IP purity feeds empty — fetching stamparm/ipsum + X4BNet in background..."
+                );
                 if let Err(e) = state_feeds.refresh_feeds_and_recompute().await {
                     warn!(error = %e, "Background offline feed fetch failed (will retry on user click)");
                 }
@@ -445,7 +465,9 @@ impl AppState {
                     _ = interval.tick() => {
                         match state_hk.store.run_housekeeping().await {
                             Ok(true) => {
-                                let _ = state_hk.reload_snapshot().await;
+                                if let Err(e) = state_hk.reload_snapshot().await {
+                                    warn!(error = %e, "failed to reload routing snapshot after housekeeping");
+                                }
                                 state_hk.notify_change("proxies");
                             }
                             Ok(false) => {}
@@ -495,11 +517,15 @@ impl AppState {
                 match state_tel.store.ingest_telemetry_batch(&batch).await {
                     Ok(processed) => {
                         if processed > 0 {
-                            let _ = state_tel.reload_snapshot().await;
+                            if let Err(e) = state_tel.reload_snapshot().await {
+                                warn!(error = %e, "failed to reload routing snapshot after telemetry flush");
+                            }
                             state_tel.notify_change("proxies");
                         }
                     }
-                    Err(e) => warn!(error = %e, batch_len = batch.len(), "background telemetry flush failed"),
+                    Err(e) => {
+                        warn!(error = %e, batch_len = batch.len(), "background telemetry flush failed")
+                    }
                 }
             }
         });

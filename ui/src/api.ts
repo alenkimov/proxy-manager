@@ -19,10 +19,10 @@ import type {
   VersionResponse,
 } from './types';
 
-async function rootFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(path: string, init?: RequestInit, defaultHeaders?: Record<string, string>): Promise<T> {
   const res = await fetch(path, {
-    headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers: { ...defaultHeaders, ...(init?.headers ?? {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -38,24 +38,11 @@ async function rootFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api/v1${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiClientError(data?.error || `HTTP ${res.status}`, {
-      code: typeof data?.error_code === 'string' ? data.error_code : undefined,
-      params:
-        data?.error_params && typeof data.error_params === 'object'
-          ? (data.error_params as Record<string, unknown>)
-          : undefined,
-      status: res.status,
-    });
-  }
-  return data as T;
-}
+const rootFetch = <T>(path: string, init?: RequestInit): Promise<T> =>
+  requestJson<T>(path, init, { Accept: 'application/json' });
+
+const apiFetch = <T>(path: string, init?: RequestInit): Promise<T> =>
+  requestJson<T>(`/api/v1${path}`, init, { 'Content-Type': 'application/json' });
 
 export const api = {
   getSummary: () => apiFetch<SummaryResponse>('/summary'),

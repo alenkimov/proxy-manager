@@ -39,8 +39,9 @@ node scripts/check-sloc.mjs --root . --include crates --include ui/src --baselin
 echo "[3/6] Building UI (tsc -b && vite build) and running UI tests (VG-02, VG-05)..."
 (cd ui && npm run build && npm test)
 
-echo "[4/6] Running Rust workspace check & tests (VG-02, VG-05)..."
+echo "[4/6] Running Rust workspace check, clippy & tests (VG-02, VG-05)..."
 cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings -A deprecated
 cargo test --workspace
 
 echo "[5/6] Checking Secret Scan Gate across tracked files (VG-06)..."

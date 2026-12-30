@@ -49,7 +49,9 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
     let auth_creds = parse_proxy_auth_header(lines);
 
     let Some((username, password)) = auth_creds else {
-        ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        ctx.metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         let _ = client
             .write_all(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy-manager\"\r\nContent-Length: 0\r\n\r\n",
@@ -79,29 +81,34 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
 
     let domain_key = classify_target(&target_host, None);
     let snapshot = ctx.snapshot.load();
-    let (slot_id, candidates, collision_warning) =
-        match snapshot.resolve(&username, &password, &domain_key) {
-            RouteResolution::Chain {
-                slot_id,
-                candidates,
-                collision_warning,
-            } => (slot_id, candidates, collision_warning),
-            RouteResolution::AuthFailed => {
-                ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
-                let _ = client
+    let (slot_id, candidates, collision_warning) = match snapshot.resolve(
+        &username,
+        &password,
+        &domain_key,
+    ) {
+        RouteResolution::Chain {
+            slot_id,
+            candidates,
+            collision_warning,
+        } => (slot_id, candidates, collision_warning),
+        RouteResolution::AuthFailed => {
+            ctx.metrics
+                .auth_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = client
                     .write_all(
                         b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy-manager\"\r\nContent-Length: 0\r\n\r\n",
                     )
                     .await;
-                return;
-            }
-            RouteResolution::NoHealthyProxy => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return;
-            }
-        };
+            return;
+        }
+        RouteResolution::NoHealthyProxy => {
+            let _ = client
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return;
+        }
+    };
 
     if collision_warning {
         emit_dp_event(
@@ -154,15 +161,7 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
         }
     }
 
-    relay_tunnel(
-        client,
-        upstream,
-        ctx,
-        slot_id,
-        chosen_proxy.id,
-        domain_key,
-    )
-    .await;
+    relay_tunnel(client, upstream, ctx, slot_id, chosen_proxy.id, domain_key).await;
 }
 
 fn parse_proxy_auth_header<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(String, String)> {
@@ -175,14 +174,20 @@ fn parse_proxy_auth_header<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(
             continue;
         }
         let val = val.trim();
-        let Some(b64) = val.strip_prefix("Basic ").or_else(|| val.strip_prefix("basic ")) else {
+        let Some(b64) = val
+            .strip_prefix("Basic ")
+            .or_else(|| val.strip_prefix("basic "))
+        else {
             continue;
         };
         if let Some((u, p)) = B64
             .decode(b64.trim())
             .ok()
             .and_then(|d| String::from_utf8(d).ok())
-            .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+            .and_then(|s| {
+                s.split_once(':')
+                    .map(|(u, p)| (u.to_string(), p.to_string()))
+            })
         {
             auth_creds = Some((u, p));
         }
@@ -235,12 +240,11 @@ fn rewrite_plain_http_request(header_str: &str, leftover: &[u8]) -> Vec<u8> {
         out.push_str(&format!("{} {} {}\r\n", method, path, version));
     }
     for line in lines {
-        if let Some((name, _)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("proxy-authorization")
-                || name.eq_ignore_ascii_case("proxy-connection")
-            {
-                continue;
-            }
+        if let Some((name, _)) = line.split_once(':')
+            && (name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("proxy-connection"))
+        {
+            continue;
         }
         out.push_str(line);
         out.push_str("\r\n");

@@ -61,8 +61,8 @@ pub fn compute_endpoint_fingerprint(
 pub fn percent_encode_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
         if is_unreserved {
             out.push(byte as char);
         } else {
@@ -110,6 +110,7 @@ pub fn format_proxy_url(
 /// - `host:port:user:pass`
 /// - `host:port@user:pass`
 /// - `host:port`
+///
 /// Optional inline suffixes:
 /// - `[https://rotate.example/change]` or `|https://rotate.example/change`
 /// - `{My Label}` (AdsPower remark syntax)
@@ -132,7 +133,13 @@ pub fn parse_bulk_proxies(
             continue;
         }
 
-        match parse_single_line(trimmed, line_number, default_protocol, default_kind, default_tags) {
+        match parse_single_line(
+            trimmed,
+            line_number,
+            default_protocol,
+            default_kind,
+            default_tags,
+        ) {
             Ok(item) => {
                 if seen_fingerprints.insert(item.fingerprint.clone()) {
                     parsed.push(item);
@@ -141,7 +148,10 @@ pub fn parse_bulk_proxies(
                 }
             }
             Err(reason) => {
-                errors.push(ParseErrorLine { line_number, reason });
+                errors.push(ParseErrorLine {
+                    line_number,
+                    reason,
+                });
             }
         }
     }
@@ -170,35 +180,39 @@ fn parse_single_line(
         .collect();
 
     // Extract AdsPower `{remark}` if present at the end or inline.
-    if let (Some(open), Some(close)) = (work.rfind('{'), work.rfind('}')) {
-        if close > open {
-            let remark = work[open + 1..close].trim().to_string();
-            if !remark.is_empty() {
-                label = remark;
-            }
-            work = format!("{}{}", &work[..open], &work[close + 1..]).trim().to_string();
+    if let (Some(open), Some(close)) = (work.rfind('{'), work.rfind('}'))
+        && close > open
+    {
+        let remark = work[open + 1..close].trim().to_string();
+        if !remark.is_empty() {
+            label = remark;
         }
+        work = format!("{}{}", &work[..open], &work[close + 1..])
+            .trim()
+            .to_string();
     }
 
     // Extract ShardBrowser `[rotation_url]` if it starts with http:// or https://.
-    if let (Some(open), Some(close)) = (work.rfind('['), work.rfind(']')) {
-        if close > open {
-            let inside = work[open + 1..close].trim();
-            if inside.starts_with("http://") || inside.starts_with("https://") {
-                rotation_url = Some(inside.to_string());
-                work = format!("{}{}", &work[..open], &work[close + 1..]).trim().to_string();
-            }
+    if let (Some(open), Some(close)) = (work.rfind('['), work.rfind(']'))
+        && close > open
+    {
+        let inside = work[open + 1..close].trim();
+        if inside.starts_with("http://") || inside.starts_with("https://") {
+            rotation_url = Some(inside.to_string());
+            work = format!("{}{}", &work[..open], &work[close + 1..])
+                .trim()
+                .to_string();
         }
     }
 
     // Extract `|https://rotation_url` suffix.
-    if rotation_url.is_none() {
-        if let Some((left, right)) = work.split_once('|') {
-            let candidate = right.trim();
-            if candidate.starts_with("http://") || candidate.starts_with("https://") {
-                rotation_url = Some(candidate.to_string());
-                work = left.trim().to_string();
-            }
+    if rotation_url.is_none()
+        && let Some((left, right)) = work.split_once('|')
+    {
+        let candidate = right.trim();
+        if candidate.starts_with("http://") || candidate.starts_with("https://") {
+            rotation_url = Some(candidate.to_string());
+            work = left.trim().to_string();
         }
     }
 
@@ -290,16 +304,16 @@ fn parse_endpoint_and_creds(
         }
         // Fallback: try standard URL parser (handles percent-encoded userinfo).
         let candidate = format!("{}://{}", protocol.as_str(), clean);
-        if let Ok(parsed_url) = Url::parse(&candidate) {
-            if let (Some(host), Some(port)) = (parsed_url.host_str(), parsed_url.port()) {
-                let u = if parsed_url.username().is_empty() {
-                    None
-                } else {
-                    Some(percent_decode(parsed_url.username()))
-                };
-                let p = parsed_url.password().map(percent_decode);
-                return Ok((host.to_string(), port, u, p));
-            }
+        if let Ok(parsed_url) = Url::parse(&candidate)
+            && let (Some(host), Some(port)) = (parsed_url.host_str(), parsed_url.port())
+        {
+            let u = if parsed_url.username().is_empty() {
+                None
+            } else {
+                Some(percent_decode(parsed_url.username()))
+            };
+            let p = parsed_url.password().map(percent_decode);
+            return Ok((host.to_string(), port, u, p));
         }
         return Err("could not parse host:port around '@'".to_string());
     }
@@ -315,19 +329,17 @@ fn parse_endpoint_and_creds(
     let p1 = parts.next();
     let p2 = parts.next();
     let p3 = parts.next();
-    if let (Some(h), Some(port_str), Some(u), Some(p)) = (p0, p1, p2, p3) {
-        if !h.is_empty() {
-            if let Ok(port) = port_str.parse::<u16>() {
-                if port > 0 {
-                    return Ok((
-                        h.to_string(),
-                        port,
-                        Some(u.to_string()),
-                        Some(p.to_string()),
-                    ));
-                }
-            }
-        }
+    if let (Some(h), Some(port_str), Some(u), Some(p)) = (p0, p1, p2, p3)
+        && !h.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Ok((
+            h.to_string(),
+            port,
+            Some(u.to_string()),
+            Some(p.to_string()),
+        ));
     }
 
     Err("unrecognized proxy format (expected host:port, user:pass@host:port, or host:port:user:pass)".to_string())
@@ -377,14 +389,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

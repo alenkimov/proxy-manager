@@ -1428,6 +1428,8 @@ dialog::backdrop {
   display: inline-block;
   flex-shrink: 0;
   vertical-align: middle;
+  border-radius: 2px;
+  overflow: hidden;
 }
 
 .flag-fallback {

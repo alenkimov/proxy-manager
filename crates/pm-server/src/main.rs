@@ -177,10 +177,10 @@ fn init_logging(data_dir: &Path, headless: bool) {
     if !headless {
         let _ = std::fs::create_dir_all(data_dir);
         let log_path = data_dir.join("proxy-manager.log");
-        if let Ok(meta) = std::fs::metadata(&log_path) {
-            if meta.len() > 5 * 1024 * 1024 {
-                let _ = std::fs::write(&log_path, b"");
-            }
+        if let Ok(meta) = std::fs::metadata(&log_path)
+            && meta.len() > 5 * 1024 * 1024
+        {
+            let _ = std::fs::write(&log_path, b"");
         }
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
             let _ = tracing_subscriber::fmt()
@@ -454,7 +454,13 @@ mod tests {
         // Explicit --data-dir always wins.
         let explicit = root.join("custom");
         assert_eq!(
-            resolve_data_dir_from(Some(explicit.clone()), Some(&exe), Some(&local_app), None, None),
+            resolve_data_dir_from(
+                Some(explicit.clone()),
+                Some(&exe),
+                Some(&local_app),
+                None,
+                None
+            ),
             explicit
         );
 

@@ -106,18 +106,17 @@ pub fn rank_candidate_proxies(
         proxies.iter().map(|p| (p.id.as_str(), p)).collect();
 
     for slot in all_slots {
-        if slot.project_id == query.project.id && query.ignore_slot_id != Some(slot.id.as_str()) {
-            if let Some(pid) = &slot.primary_proxy_id {
-                if let Some(prx) = proxy_by_id.get(pid.as_str()) {
-                    if let Some(intel) = &prx.intel {
-                        if let Some(sub) = intel.exit_ip.as_deref().and_then(slash24) {
-                            *project_subnets.entry(sub).or_default() += 1;
-                        }
-                        if let Some(asn) = intel.asn {
-                            *project_asns.entry(asn).or_default() += 1;
-                        }
-                    }
-                }
+        if slot.project_id == query.project.id
+            && query.ignore_slot_id != Some(slot.id.as_str())
+            && let Some(pid) = &slot.primary_proxy_id
+            && let Some(prx) = proxy_by_id.get(pid.as_str())
+            && let Some(intel) = &prx.intel
+        {
+            if let Some(sub) = intel.exit_ip.as_deref().and_then(slash24) {
+                *project_subnets.entry(sub).or_default() += 1;
+            }
+            if let Some(asn) = intel.asn {
+                *project_asns.entry(asn).or_default() += 1;
             }
         }
     }
@@ -149,10 +148,10 @@ pub fn rank_candidate_proxies(
         if p.status != ProxyStatus::Active {
             continue;
         }
-        if let Some(exp) = p.expires_at {
-            if exp <= now {
-                continue;
-            }
+        if let Some(exp) = p.expires_at
+            && exp <= now
+        {
+            continue;
         }
 
         // Check required tags subset.
@@ -163,10 +162,11 @@ pub fn rank_candidate_proxies(
 
         // Check none of the target domains is banned on this proxy.
         for dh in &p.domain_health {
-            if target_domains.contains(&dh.domain_key) && dh.state == DomainHealthState::Banned {
-                if dh.banned_until.map(|u| u > now).unwrap_or(true) {
-                    continue 'proxy_loop;
-                }
+            if target_domains.contains(&dh.domain_key)
+                && dh.state == DomainHealthState::Banned
+                && dh.banned_until.map(|u| u > now).unwrap_or(true)
+            {
+                continue 'proxy_loop;
             }
         }
 
@@ -293,15 +293,15 @@ pub fn rank_candidate_proxies(
             }
             score += (intel.blocklist_hits.len() as f64) * 400.0;
             // Priority 4: /24 subnet and ASN diversity for same project.
-            if let Some(sub) = intel.exit_ip.as_deref().and_then(slash24) {
-                if let Some(&cnt) = project_subnets.get(&sub) {
-                    score += (cnt as f64) * 600.0;
-                }
+            if let Some(sub) = intel.exit_ip.as_deref().and_then(slash24)
+                && let Some(&cnt) = project_subnets.get(&sub)
+            {
+                score += (cnt as f64) * 600.0;
             }
-            if let Some(asn) = intel.asn {
-                if let Some(&cnt) = project_asns.get(&asn) {
-                    score += (cnt as f64) * 120.0;
-                }
+            if let Some(asn) = intel.asn
+                && let Some(&cnt) = project_asns.get(&asn)
+            {
+                score += (cnt as f64) * 120.0;
             }
         } else {
             // Unchecked proxy gets mild penalty compared to verified proxies.
@@ -317,12 +317,10 @@ pub fn rank_candidate_proxies(
             .unwrap_or(false);
         if is_del_np {
             score += 2000.0;
-        } else if !auto_renewing {
-            if let Some(exp) = p.expires_at {
-                let hours_left = (exp - now).num_hours();
-                if hours_left < 72 {
-                    score += ((72 - hours_left.max(0)) as f64) * 20.0;
-                }
+        } else if !auto_renewing && let Some(exp) = p.expires_at {
+            let hours_left = (exp - now).num_hours();
+            if hours_left < 72 {
+                score += ((72 - hours_left.max(0)) as f64) * 20.0;
             }
         }
 
@@ -348,10 +346,9 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("project '{}' not found", req.project))?;
 
         let all_slots = self.list_slots().await?;
-        if let Some(existing) = all_slots
-            .iter()
-            .find(|s| s.project_id == project.id && s.external_identity_id == req.external_identity_id)
-        {
+        if let Some(existing) = all_slots.iter().find(|s| {
+            s.project_id == project.id && s.external_identity_id == req.external_identity_id
+        }) {
             return Ok(existing.clone());
         }
 
@@ -381,7 +378,10 @@ impl Store {
 
         let exclude = HashSet::new();
         let chosen_proxy_id = if let Some(ref pref) = req.preferred_proxy_id {
-            if proxies.iter().any(|p| &p.id == pref && p.status.is_routable()) {
+            if proxies
+                .iter()
+                .any(|p| &p.id == pref && p.status.is_routable())
+            {
                 Some(pref.clone())
             } else {
                 bail!("preferred proxy '{}' not found or not active", pref);
@@ -411,19 +411,19 @@ impl Store {
         };
 
         let slot_id = self
-            .insert_slot(
-                &project.id,
-                &project.slug,
-                &req.external_identity_id,
-                &label,
-                &clean_tags,
-                &clean_domains,
-                req.isolation_mode,
-                req.failover_mode,
-                req.max_accounts_per_proxy_override,
-                chosen_proxy_id.as_deref(),
-                req.pinned,
-            )
+            .insert_slot(crate::db::InsertSlotParams {
+                project_id: &project.id,
+                project_slug: &project.slug,
+                external_identity_id: &req.external_identity_id,
+                label: &label,
+                required_tags: &clean_tags,
+                target_domains: &clean_domains,
+                isolation_mode: req.isolation_mode,
+                failover_mode: req.failover_mode,
+                max_accounts_override: req.max_accounts_per_proxy_override,
+                primary_proxy_id: chosen_proxy_id.as_deref(),
+                pinned: req.pinned,
+            })
             .await?;
 
         self.record_event(
@@ -494,10 +494,12 @@ impl Store {
                 &all_slots,
                 &projects_by_id,
             );
-            ranked
-                .first()
-                .map(|(id, _)| id.clone())
-                .ok_or_else(|| anyhow::anyhow!("no eligible replacement proxy available for slot {}", slot_id))?
+            ranked.first().map(|(id, _)| id.clone()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no eligible replacement proxy available for slot {}",
+                    slot_id
+                )
+            })?
         };
 
         let old_proxy_id = slot.primary_proxy_id.clone();

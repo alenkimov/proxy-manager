@@ -338,15 +338,14 @@ pub async fn run_listener(
 
 async fn dispatch_connection(stream: TcpStream, ctx: DataPlaneContext) {
     let mut first = [0u8; 1];
-    match tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut first)).await {
-        Ok(Ok(1)) => {
-            if first[0] == 0x05 {
-                socks5::handle_socks5_client(stream, ctx).await;
-            } else {
-                http_connect::handle_http_client(stream, ctx).await;
-            }
+    if let Ok(Ok(1)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut first)).await
+    {
+        if first[0] == 0x05 {
+            socks5::handle_socks5_client(stream, ctx).await;
+        } else {
+            http_connect::handle_http_client(stream, ctx).await;
         }
-        _ => {}
     }
 }
 
@@ -390,7 +389,10 @@ mod tests {
     }
 
     /// Starts a mock HTTP CONNECT upstream proxy (either working or returning a fixed error status like 402).
-    async fn start_mock_http_proxy(forced_status: Option<&'static str>, fixed_target: SocketAddr) -> SocketAddr {
+    async fn start_mock_http_proxy(
+        forced_status: Option<&'static str>,
+        fixed_target: SocketAddr,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -408,7 +410,9 @@ mod tests {
                         let _ = client
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                             .await;
-                        let _ = copy_bidirectional_with_sizes(&mut client, &mut target, 16384, 16384).await;
+                        let _ =
+                            copy_bidirectional_with_sizes(&mut client, &mut target, 16384, 16384)
+                                .await;
                     }
                 });
             }
@@ -448,7 +452,12 @@ mod tests {
         RoutingSnapshot::from_parts(1, proxies, slots)
     }
 
-    async fn connect_via_http_dp(dp_addr: SocketAddr, user: &str, pass: &str, target: &str) -> TcpStream {
+    async fn connect_via_http_dp(
+        dp_addr: SocketAddr,
+        user: &str,
+        pass: &str,
+        target: &str,
+    ) -> TcpStream {
         let mut s = TcpStream::connect(dp_addr).await.unwrap();
         let _ = s.set_nodelay(true);
         let auth = B64.encode(format!("{}:{}", user, pass));
@@ -459,7 +468,10 @@ mod tests {
         let mut resp = [0u8; 256];
         let n = s.read(&mut resp).await.unwrap();
         let text = String::from_utf8_lossy(&resp[..n]);
-        assert!(text.starts_with("HTTP/1.1 200"), "unexpected response: {text}");
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected response: {text}"
+        );
         s
     }
 
@@ -510,7 +522,8 @@ mod tests {
         let shutdown = CancellationToken::new();
         let dp_task = tokio::spawn(run_listener(listener, ctx, shutdown.clone()));
 
-        let mut s = connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443").await;
+        let mut s =
+            connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443").await;
         s.write_all(b"ping").await.unwrap();
         let mut rbuf = [0u8; 32];
         let n = s.read(&mut rbuf).await.unwrap();
@@ -539,7 +552,8 @@ mod tests {
         assert_eq!(cancelled, 1);
 
         // New request on the SAME slot URL immediately routes to B without restart!
-        let mut s2 = connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443").await;
+        let mut s2 =
+            connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443").await;
         s2.write_all(b"buy").await.unwrap();
         let n2 = s2.read(&mut rbuf).await.unwrap();
         assert_eq!(&rbuf[..n2], b"B:buy");
@@ -560,20 +574,26 @@ mod tests {
         samples_us.sort_unstable();
         let p50 = samples_us[samples_us.len() / 2];
         let p99 = samples_us[(samples_us.len() * 99) / 100];
-        println!("[BENCH] Rust Data Plane warm tunnel (through mock HTTP proxy): p50={p50}µs, p99={p99}µs");
+        println!(
+            "[BENCH] Rust Data Plane warm tunnel (through mock HTTP proxy): p50={p50}µs, p99={p99}µs"
+        );
         assert!(p50 < 2000, "warm tunnel p50 unexpectedly high: {p50}µs");
 
         // 4. Cold HTTP CONNECT handshake benchmark (200 iterations).
         let mut cold_http_us = Vec::with_capacity(200);
         for _ in 0..200 {
             let t0 = Instant::now();
-            let _c = connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443").await;
+            let _c =
+                connect_via_http_dp(dp_addr, "s_bota_test", "tok_secret", "api.example.com:443")
+                    .await;
             cold_http_us.push(t0.elapsed().as_micros());
         }
         cold_http_us.sort_unstable();
         let cold_p50 = cold_http_us[cold_http_us.len() / 2];
         let cold_p99 = cold_http_us[(cold_http_us.len() * 99) / 100];
-        println!("[BENCH] Cold HTTP CONNECT via Data Plane -> mock upstream: p50={cold_p50}µs, p99={cold_p99}µs");
+        println!(
+            "[BENCH] Cold HTTP CONNECT via Data Plane -> mock upstream: p50={cold_p50}µs, p99={cold_p99}µs"
+        );
 
         // 5. SOCKS5 client -> Data Plane -> HTTP upstream cross-protocol translation test!
         let mut s5 = TcpStream::connect(dp_addr).await.unwrap();
@@ -612,8 +632,7 @@ mod tests {
     #[test]
     fn swap_policy_drain_new_only_keeps_active_tunnels_alive() {
         let registry = ActiveTunnelRegistry::default();
-        let (_id, cancel) =
-            registry.register(Some("s1".into()), "p1".into(), "example.com".into());
+        let (_id, cancel) = registry.register(Some("s1".into()), "p1".into(), "example.com".into());
 
         assert_eq!(
             registry.apply_for_slot("s1", Some("p1"), SwapPolicy::DrainNewOnly),

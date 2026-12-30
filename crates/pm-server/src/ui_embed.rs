@@ -22,14 +22,14 @@ pub async fn serve_ui(uri: Uri) -> Response {
     }
 
     // SPA fallback to index.html for non-API routes.
-    if !asset_path.starts_with("api/") {
-        if let Some(index) = UiAssets::get("index.html") {
-            return (
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                index.data.into_owned(),
-            )
-                .into_response();
-        }
+    if !asset_path.starts_with("api/")
+        && let Some(index) = UiAssets::get("index.html")
+    {
+        return (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            index.data.into_owned(),
+        )
+            .into_response();
     }
 
     (StatusCode::NOT_FOUND, "Not Found").into_response()

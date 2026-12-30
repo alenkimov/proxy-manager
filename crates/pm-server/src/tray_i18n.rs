@@ -65,7 +65,12 @@ pub fn strings(locale: TrayLocale) -> TrayStrings {
     }
 }
 
-pub fn format_status_line(locale: TrayLocale, active: i64, degraded: i64, tunnels: usize) -> String {
+pub fn format_status_line(
+    locale: TrayLocale,
+    active: i64,
+    degraded: i64,
+    tunnels: usize,
+) -> String {
     let s = strings(locale);
     format!(
         "{}: {} | {}: {} | {}: {}",
@@ -105,7 +110,9 @@ pub fn api_error_ru(code: Option<&str>, status: u16) -> (&'static str, Option<&'
         ),
         Some("err.direct_credentials_disabled") => (
             "Прямая выдача паролей прокси отключена для этого проекта.",
-            Some("Используйте локальный Slot URL или включите allow_direct_credentials в настройках проекта."),
+            Some(
+                "Используйте локальный Slot URL или включите allow_direct_credentials в настройках проекта.",
+            ),
         ),
         Some("err.no_healthy_replacement") => (
             "Нет свободного здорового прокси для замены.",
@@ -170,14 +177,22 @@ mod tests {
         assert_eq!(TrayLocale::from_u8(99), TrayLocale::En);
 
         let en = strings(TrayLocale::En);
-        assert!(!en.open_ui.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)));
+        assert!(
+            !en.open_ui
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+        );
         assert_eq!(
             format_status_line(TrayLocale::En, 5, 1, 3),
             "Active: 5 | Degraded: 1 | Tunnels: 3"
         );
 
         let ru = strings(TrayLocale::Ru);
-        assert!(ru.open_ui.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)));
+        assert!(
+            ru.open_ui
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+        );
         assert!(format_status_line(TrayLocale::Ru, 5, 1, 3).contains("5"));
     }
 }

@@ -44,9 +44,11 @@ try {
     if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "ui npm test failed" }
     Pop-Location
 
-    Write-Host "[4/6] Running Rust workspace check & tests (VG-02, VG-05)..."
+    Write-Host "[4/6] Running Rust workspace check, clippy & tests (VG-02, VG-05)..."
     cargo check --workspace
     if ($LASTEXITCODE -ne 0) { Fail "cargo check --workspace failed" }
+    cargo clippy --workspace --all-targets -- -D warnings -A deprecated
+    if ($LASTEXITCODE -ne 0) { Fail "cargo clippy --workspace --all-targets failed" }
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { Fail "cargo test --workspace failed" }
 

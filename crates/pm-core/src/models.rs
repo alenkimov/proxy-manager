@@ -475,10 +475,10 @@ pub fn normalize_domain_key(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(&trimmed);
     let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if let Some(stripped) = host_port.strip_prefix('[') {
-        if let Some((ip, _)) = stripped.split_once(']') {
-            return ip.to_string();
-        }
+    if let Some(stripped) = host_port.strip_prefix('[')
+        && let Some((ip, _)) = stripped.split_once(']')
+    {
+        return ip.to_string();
     }
     host_port
         .split(':')
@@ -500,5 +500,9 @@ pub fn make_slot_id(project_slug: &str) -> String {
     } else {
         clean_slug.as_str()
     };
-    format!("s_{}_{}", slug, ulid::Ulid::new().to_string().to_ascii_lowercase())
+    format!(
+        "s_{}_{}",
+        slug,
+        ulid::Ulid::new().to_string().to_ascii_lowercase()
+    )
 }

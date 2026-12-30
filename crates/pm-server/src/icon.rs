@@ -221,7 +221,7 @@ pub fn build_ico_bytes() -> Vec<u8> {
 }
 
 fn rgba_to_ico_dib(rgba: &[u8], size: u32) -> Vec<u8> {
-    let and_row_bytes = (((size + 31) / 32) * 4) as usize;
+    let and_row_bytes = (size.div_ceil(32) * 4) as usize;
     let pixel_bytes = (size * size * 4) as usize;
     let mask_bytes = and_row_bytes * (size as usize);
     let mut dib = Vec::with_capacity(40 + pixel_bytes + mask_bytes);

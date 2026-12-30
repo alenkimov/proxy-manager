@@ -149,6 +149,13 @@ impl std::fmt::Debug for ShardXClient {
     }
 }
 
+#[derive(Debug)]
+pub struct ShardXSyncBatch {
+    pub state: ShardXCachedState,
+    pub items: Vec<ProviderProxySyncItem>,
+    pub failed_order_ids: std::collections::HashSet<i64>,
+}
+
 impl ShardXClient {
     pub fn new(api_key: String, preferred_protocol: ProxyProtocol) -> Result<Self> {
         Self::with_base_url(api_key, preferred_protocol, SHARDX_API_BASE.to_string())
@@ -167,7 +174,7 @@ impl ShardXClient {
             .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
-            .user_agent("proxy-manager/0.1")
+            .user_agent(concat!("proxy-manager/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build ShardX HTTP client")?;
         Ok(Self {
@@ -179,30 +186,61 @@ impl ShardXClient {
     }
 
     async fn parse_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-        if let Ok(parsed) = serde_json::from_str::<ApiMessageResp>(body) {
-            if !parsed.message.is_empty() {
-                return anyhow::anyhow!("ShardX API HTTP {}: {}", status.as_u16(), parsed.message);
-            }
+        if let Ok(parsed) = serde_json::from_str::<ApiMessageResp>(body)
+            && !parsed.message.is_empty()
+        {
+            return anyhow::anyhow!("ShardX API HTTP {}: {}", status.as_u16(), parsed.message);
         }
         let snippet: String = body.chars().take(180).collect();
         anyhow::anyhow!("ShardX API HTTP {}: {}", status.as_u16(), snippet)
     }
 
-    pub async fn get_me(&self) -> Result<ShardXMe> {
-        let url = format!("{}/user/api/me", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
+    async fn send_checked(&self, req: reqwest::RequestBuilder, ctx: &str) -> Result<String> {
+        let resp = req
             .bearer_auth(&self.api_key)
             .send()
             .await
-            .context("ShardX /user/api/me request failed")?;
+            .with_context(|| ctx.to_string())?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("failed to read {ctx} response body"))?;
         if !status.is_success() {
             return Err(Self::parse_error(status, &body).await);
         }
-        serde_json::from_str::<ShardXMe>(&body).context("failed to parse ShardX /user/api/me")
+        Ok(body)
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, ctx: &str) -> Result<T> {
+        let body = self.send_checked(self.http.get(url), ctx).await?;
+        serde_json::from_str::<T>(&body).with_context(|| format!("failed to parse {ctx}"))
+    }
+
+    async fn post_message(
+        &self,
+        url: &str,
+        payload: Option<&serde_json::Value>,
+        idem_key: Option<String>,
+        ctx: &str,
+        fallback: &str,
+    ) -> Result<String> {
+        let mut req = self.http.post(url);
+        if let Some(body) = payload {
+            req = req.json(body);
+        }
+        if let Some(key) = idem_key {
+            req = req.header("Idempotency-Key", key);
+        }
+        let body = self.send_checked(req, ctx).await?;
+        Ok(serde_json::from_str::<ApiMessageResp>(&body)
+            .map(|p| p.message)
+            .unwrap_or_else(|_| fallback.to_string()))
+    }
+
+    pub async fn get_me(&self) -> Result<ShardXMe> {
+        let url = format!("{}/user/api/me", self.base_url);
+        self.get_json(&url, "ShardX /user/api/me").await
     }
 
     pub async fn list_orders(&self, status_filter: &str) -> Result<Vec<ShardXOrderSummary>> {
@@ -213,20 +251,8 @@ impl ShardXClient {
                 "{}/user/api/orders?status={}&offset={}&limit=100",
                 self.base_url, status_filter, offset
             );
-            let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(&self.api_key)
-                .send()
-                .await
-                .with_context(|| format!("ShardX /user/api/orders?status={status_filter} failed"))?;
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(Self::parse_error(status, &body).await);
-            }
-            let parsed: OrdersListResp =
-                serde_json::from_str(&body).context("failed to parse ShardX orders list")?;
+            let ctx = format!("ShardX /user/api/orders?status={status_filter}");
+            let parsed: OrdersListResp = self.get_json(&url, &ctx).await?;
             let batch_len = parsed.orders.len();
             all.extend(parsed.orders);
             if parsed.next.is_none() || batch_len < 100 {
@@ -239,20 +265,9 @@ impl ShardXClient {
 
     pub async fn get_order(&self, order_id: i64) -> Result<ShardXOrderDetail> {
         let url = format!("{}/user/api/orders/{}", self.base_url, order_id);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .with_context(|| format!("ShardX GET /user/api/orders/{order_id} failed"))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: OrderDetailResp =
-            serde_json::from_str(&body).context("failed to parse ShardX order detail")?;
+        let parsed: OrderDetailResp = self
+            .get_json(&url, &format!("ShardX GET /user/api/orders/{order_id}"))
+            .await?;
         Ok(parsed.order)
     }
 
@@ -264,20 +279,8 @@ impl ShardXClient {
             "{}/user/api/proxies/active?order_id={}",
             self.base_url, order_id
         );
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .with_context(|| format!("ShardX GET /user/api/proxies/active?order_id={order_id} failed"))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: ActiveProxiesResp =
-            serde_json::from_str(&body).context("failed to parse ShardX active proxies")?;
+        let ctx = format!("ShardX GET /user/api/proxies/active?order_id={order_id}");
+        let parsed: ActiveProxiesResp = self.get_json(&url, &ctx).await?;
         Ok((parsed.order_tag, parsed.data))
     }
 
@@ -313,26 +316,15 @@ impl ShardXClient {
 
     pub async fn set_del_np(&self, order_id: i64, ip: &str, value: bool) -> Result<String> {
         let url = format!("{}/user/api/orders/{}/del-np/set", self.base_url, order_id);
-        let payload = serde_json::json!({
-            "items": [{ "ip": ip, "value": value }]
-        });
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("ShardX del-np request failed")?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: ApiMessageResp = serde_json::from_str(&body).unwrap_or(ApiMessageResp {
-            message: "Updated".into(),
-        });
-        Ok(parsed.message)
+        let payload = serde_json::json!({ "items": [{ "ip": ip, "value": value }] });
+        self.post_message(
+            &url,
+            Some(&payload),
+            None,
+            "ShardX del-np request failed",
+            "Updated",
+        )
+        .await
     }
 
     pub async fn set_p0f_signature(
@@ -353,26 +345,15 @@ impl ShardXClient {
             "{}/user/api/orders/{}/signature/set",
             self.base_url, order_id
         );
-        let payload = serde_json::json!({
-            "items": [{ "ip": ip, "signature": clean }]
-        });
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("ShardX signature/set request failed")?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: ApiMessageResp = serde_json::from_str(&body).unwrap_or(ApiMessageResp {
-            message: "Signature updated".into(),
-        });
-        Ok(parsed.message)
+        let payload = serde_json::json!({ "items": [{ "ip": ip, "signature": clean }] });
+        self.post_message(
+            &url,
+            Some(&payload),
+            None,
+            "ShardX signature/set request failed",
+            "Signature updated",
+        )
+        .await
     }
 
     pub async fn set_auto_renewal(&self, order_id: i64, auto_renewal: bool) -> Result<String> {
@@ -380,60 +361,49 @@ impl ShardXClient {
             "{}/user/api/orders/edit-auto-renewal/{}?auto_renewal={}",
             self.base_url, order_id, auto_renewal
         );
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .context("ShardX edit-auto-renewal request failed")?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: ApiMessageResp = serde_json::from_str(&body).unwrap_or(ApiMessageResp {
-            message: "Auto-renewal updated".into(),
-        });
-        Ok(parsed.message)
+        self.post_message(
+            &url,
+            None,
+            None,
+            "ShardX edit-auto-renewal request failed",
+            "Auto-renewal updated",
+        )
+        .await
     }
 
     pub async fn renew_order(&self, order_id: i64) -> Result<String> {
         let url = format!("{}/user/api/orders/{}/renew", self.base_url, order_id);
         let idem_key = format!("pm-renew-{}-{}", order_id, ulid::Ulid::new());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header("Idempotency-Key", idem_key)
-            .send()
-            .await
-            .context("ShardX order renew request failed")?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Self::parse_error(status, &body).await);
-        }
-        let parsed: ApiMessageResp = serde_json::from_str(&body).unwrap_or(ApiMessageResp {
-            message: "Order renewed".into(),
-        });
-        Ok(parsed.message)
+        self.post_message(
+            &url,
+            None,
+            Some(idem_key),
+            "ShardX order renew request failed",
+            "Order renewed",
+        )
+        .await
     }
 
     /// Full sync against ShardX API: fetches account balance, residential traffic tiers,
     /// active + on-hold orders, and active DC/ISP proxies with real `until` expiration dates.
-    pub async fn fetch_full_sync(
-        &self,
-        provider_name: &str,
-    ) -> Result<(ShardXCachedState, Vec<ProviderProxySyncItem>)> {
+    pub async fn fetch_full_sync(&self, provider_name: &str) -> Result<ShardXSyncBatch> {
         let me = self.get_me().await?;
 
-        // Fetch active + on-hold orders.
-        let active_orders = self.list_orders("active").await.unwrap_or_default();
-        let on_hold_orders = self.list_orders("on-hold").await.unwrap_or_default();
+        let active_orders = self
+            .list_orders("active")
+            .await
+            .context("failed to list active ShardX orders")?;
+        let on_hold_orders = match self.list_orders("on-hold").await {
+            Ok(orders) => orders,
+            Err(e) => {
+                warn!(error = %e, "failed to list on-hold ShardX orders; continuing with active orders");
+                Vec::new()
+            }
+        };
 
         let mut detailed_orders = Vec::new();
         let mut sync_items = Vec::new();
+        let mut failed_order_ids = std::collections::HashSet::new();
         let mut upcoming_auto_renewal_cents = 0i64;
         let mut due_72h_auto_renewal_cents = 0i64;
         let horizon_72h = Utc::now() + chrono::Duration::hours(72);
@@ -472,10 +442,10 @@ impl ShardXClient {
             if detail.auto_renewal == Some(true) && detail.status == "active" {
                 let renew_cost = detail.renewal_price.max(detail.price_paid);
                 upcoming_auto_renewal_cents += renew_cost;
-                if let Some(exp) = detail.expires_at.as_deref().and_then(parse_shardx_dt) {
-                    if exp <= horizon_72h {
-                        due_72h_auto_renewal_cents += renew_cost;
-                    }
+                if let Some(exp) = detail.expires_at.as_deref().and_then(parse_shardx_dt)
+                    && exp <= horizon_72h
+                {
+                    due_72h_auto_renewal_cents += renew_cost;
                 }
             }
 
@@ -503,10 +473,10 @@ impl ShardXClient {
                             let expires_at = parse_shardx_dt(&p.until)
                                 .or_else(|| detail.expires_at.as_deref().and_then(parse_shardx_dt));
                             let mut tags = vec!["shardx".to_string()];
-                            if let Some(ref t) = resolved_tag {
-                                if !tags.contains(t) {
-                                    tags.push(t.clone());
-                                }
+                            if let Some(ref t) = resolved_tag
+                                && !tags.contains(t)
+                            {
+                                tags.push(t.clone());
                             }
                             sync_items.push(ProviderProxySyncItem {
                                 protocol: self.preferred_protocol,
@@ -536,11 +506,12 @@ impl ShardXClient {
                         }
                     }
                     Err(e) => {
+                        failed_order_ids.insert(detail.order_id);
                         warn!(
                             order_id = detail.order_id,
                             product = %detail.product_name,
                             error = %e,
-                            "Skipping active proxy fetch for ShardX order"
+                            "Skipping active proxy fetch for ShardX order; existing proxies preserved"
                         );
                     }
                 }
@@ -568,7 +539,11 @@ impl ShardXClient {
             synced_at: Utc::now(),
         };
 
-        Ok((cached, sync_items))
+        Ok(ShardXSyncBatch {
+            state: cached,
+            items: sync_items,
+            failed_order_ids,
+        })
     }
 }
 
@@ -588,11 +563,13 @@ impl ProxyProviderAdapter for ShardXClient {
 
     fn fetch_proxies(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ParsedProxyLine>>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<ParsedProxyLine>>> + Send + '_>,
+    > {
         Box::pin(async move {
-            let (_, items) = self.fetch_full_sync("ShardX").await?;
-            Ok(items
+            let batch = self.fetch_full_sync("ShardX").await?;
+            Ok(batch
+                .items
                 .into_iter()
                 .enumerate()
                 .map(|(i, item)| {
@@ -605,7 +582,12 @@ impl ProxyProviderAdapter for ShardXClient {
                     );
                     ParsedProxyLine {
                         line_number: i + 1,
-                        raw_redacted: format!("{}://{}:{}", item.protocol.as_str(), item.host, item.port),
+                        raw_redacted: format!(
+                            "{}://{}:{}",
+                            item.protocol.as_str(),
+                            item.host,
+                            item.port
+                        ),
                         protocol: item.protocol,
                         kind: item.kind,
                         host: item.host,
@@ -624,8 +606,9 @@ impl ProxyProviderAdapter for ShardXClient {
 
     fn fetch_balance(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<ProviderBalance>>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<ProviderBalance>>> + Send + '_>,
+    > {
         Box::pin(async move {
             let me = self.get_me().await?;
             let mut rem_bytes = 0i64;
@@ -711,5 +694,64 @@ mod tests {
         assert!(parse_shardx_dt("2026-05-15 12:00:00").is_some());
         assert!(parse_shardx_dt("2026-12-24T09:28:00.535530").is_some());
         assert!(parse_shardx_dt("2026-12-24 09:28:00.535530").is_some());
+    }
+
+    async fn spawn_mock_shardx(active_orders_status: u16, active_proxies_status: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let (status, body) = if path.starts_with("/user/api/me") {
+                    (200, r#"{"email":"t@example.com","active_orders":1,"wallet_balance":1000}"#)
+                } else if path.starts_with("/user/api/orders?status=active") {
+                    if active_orders_status == 200 {
+                        (200, r#"{"orders":[{"order_id":42,"product_id":1,"product_name":"ISP Proxy","cycle_id":1,"cycle_name":"30d"}]}"#)
+                    } else {
+                        (active_orders_status, r#"{"message":"upstream down"}"#)
+                    }
+                } else if path.starts_with("/user/api/orders?status=on-hold") {
+                    (200, r#"{"orders":[]}"#)
+                } else if path.starts_with("/user/api/orders/42") {
+                    (200, r#"{"order":{"order_id":42,"product_name":"ISP Proxy","cycle_name":"30d","status":"active"}}"#)
+                } else if path.starts_with("/user/api/proxies/active") {
+                    if active_proxies_status == 200 {
+                        (200, r#"{"data":[]}"#)
+                    } else {
+                        (active_proxies_status, r#"{"message":"rate limited"}"#)
+                    }
+                } else {
+                    (404, r#"{}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn fetch_full_sync_fails_when_active_orders_list_fails() {
+        let base = spawn_mock_shardx(500, 200).await;
+        let client = ShardXClient::with_base_url("test-key".into(), ProxyProtocol::Http, base).unwrap();
+        assert!(client.fetch_full_sync("ShardX").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_full_sync_tracks_failed_order_ids_when_active_proxies_fail() {
+        let base = spawn_mock_shardx(200, 502).await;
+        let client = ShardXClient::with_base_url("test-key".into(), ProxyProtocol::Http, base).unwrap();
+        let batch = client.fetch_full_sync("ShardX").await.unwrap();
+        assert!(batch.failed_order_ids.contains(&42));
     }
 }

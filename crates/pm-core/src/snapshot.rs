@@ -123,12 +123,13 @@ impl RoutingSnapshot {
                 let mut candidates = Vec::with_capacity(3);
                 for offset in 0..pool_ids.len() {
                     let pid = &pool_ids[(start + offset) % pool_ids.len()];
-                    if let Some(prx) = self.proxies.get(pid) {
-                        if prx.status.is_routable() && !prx.banned_domains.contains(&domain) {
-                            candidates.push(prx.clone());
-                            if candidates.len() >= 3 {
-                                break;
-                            }
+                    if let Some(prx) = self.proxies.get(pid)
+                        && prx.status.is_routable()
+                        && !prx.banned_domains.contains(&domain)
+                    {
+                        candidates.push(prx.clone());
+                        if candidates.len() >= 3 {
+                            break;
                         }
                     }
                 }
@@ -179,18 +180,18 @@ impl RoutingSnapshot {
             if !seen.insert(pid.to_string()) {
                 return;
             }
-            if let Some(prx) = self.proxies.get(pid) {
-                if prx.status.is_routable() && !prx.banned_domains.contains(domain) {
-                    if let Some(owners) = self
-                        .proxy_exclusive_owners
-                        .get(&(pid.to_string(), domain.to_string()))
-                    {
-                        if owners.iter().any(|owner_pid| owner_pid != &slot.project_id) {
-                            *collision_warning = true;
-                        }
-                    }
-                    candidates.push(prx.clone());
+            if let Some(prx) = self.proxies.get(pid)
+                && prx.status.is_routable()
+                && !prx.banned_domains.contains(domain)
+            {
+                if let Some(owners) = self
+                    .proxy_exclusive_owners
+                    .get(&(pid.to_string(), domain.to_string()))
+                    && owners.iter().any(|owner_pid| owner_pid != &slot.project_id)
+                {
+                    *collision_warning = true;
                 }
+                candidates.push(prx.clone());
             }
         };
 
@@ -254,9 +255,7 @@ fn partition_domain_health(
     let mut banned: HashMap<String, HashSet<String>> = HashMap::new();
     let mut recovering: HashMap<String, HashSet<String>> = HashMap::new();
     for h in health_all {
-        if h.state == DomainHealthState::Banned
-            && h.banned_until.map(|u| u > now).unwrap_or(true)
-        {
+        if h.state == DomainHealthState::Banned && h.banned_until.map(|u| u > now).unwrap_or(true) {
             banned.entry(h.proxy_id).or_default().insert(h.domain_key);
         } else if crate::health::is_l4_recoverable_health(&h) {
             recovering
@@ -290,11 +289,8 @@ impl Store {
             } else {
                 raw.status
             };
-            let tags_set: HashSet<String> = raw
-                .tags
-                .iter()
-                .map(|t| t.to_ascii_lowercase())
-                .collect();
+            let tags_set: HashSet<String> =
+                raw.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
             if eff_status.is_routable() {
                 for t in &tags_set {
                     tag_pools.entry(t.clone()).or_default().push(raw.id.clone());
@@ -348,9 +344,10 @@ impl Store {
                 continue;
             };
 
-            if let (Some(pid), Some(proj)) =
-                (&slot.primary_proxy_id, compiled_projects.get(&slot.project_id))
-            {
+            if let (Some(pid), Some(proj)) = (
+                &slot.primary_proxy_id,
+                compiled_projects.get(&slot.project_id),
+            ) {
                 for excl in &proj.exclusive_domains {
                     proxy_exclusive_owners
                         .entry((pid.clone(), excl.clone()))

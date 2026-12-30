@@ -24,9 +24,13 @@ pub trait ProxyProviderAdapter: Send + Sync {
 
     fn fetch_proxies(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<ParsedProxyLine>>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<Vec<ParsedProxyLine>>> + Send + '_>,
+    >;
 
     fn fetch_balance(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Option<ProviderBalance>>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<Option<ProviderBalance>>> + Send + '_>,
+    >;
 }

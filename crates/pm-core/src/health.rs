@@ -1,5 +1,5 @@
 use crate::allocator::{AllocationQuery, rank_candidate_proxies};
-use crate::db::Store;
+use crate::db::{AlertInput, DomainHealthUpdate, Store};
 use crate::models::{
     AlertSeverity, DomainHealthState, DomainHealthView, FailoverMode, ProjectView, ProxyStatus,
     TelemetryEventInput, normalize_domain_key,
@@ -83,7 +83,11 @@ struct DomainTransition {
 }
 
 impl DomainTransition {
-    fn ok(new_state: DomainHealthState, new_streak: i64, banned_until: Option<DateTime<Utc>>) -> Self {
+    fn ok(
+        new_state: DomainHealthState,
+        new_streak: i64,
+        banned_until: Option<DateTime<Utc>>,
+    ) -> Self {
         Self {
             delta_403: 0,
             delta_429: 0,
@@ -95,7 +99,13 @@ impl DomainTransition {
         }
     }
 
-    fn err(delta_403: i64, delta_429: i64, new_streak: i64, new_state: DomainHealthState, banned_until: Option<DateTime<Utc>>) -> Self {
+    fn err(
+        delta_403: i64,
+        delta_429: i64,
+        new_streak: i64,
+        new_state: DomainHealthState,
+        banned_until: Option<DateTime<Utc>>,
+    ) -> Self {
         Self {
             delta_403,
             delta_429,
@@ -155,7 +165,8 @@ fn transition_domain_health(
         },
         402 => {
             tracker.reset(key);
-            let mut tr = DomainTransition::err(0, 0, prev_streak + 1, DomainHealthState::Banned, None);
+            let mut tr =
+                DomainTransition::err(0, 0, prev_streak + 1, DomainHealthState::Banned, None);
             tr.is_payment_required = true;
             tr
         }
@@ -163,7 +174,13 @@ fn transition_domain_health(
             tracker.reset(key);
             let s = prev_streak + 1;
             if prev_state == DomainHealthState::HalfOpen || s >= BAN_STREAK_THRESHOLD {
-                DomainTransition::err(1, 0, s, DomainHealthState::Banned, Some(now + Duration::minutes(DEFAULT_BAN_TTL_MINS)))
+                DomainTransition::err(
+                    1,
+                    0,
+                    s,
+                    DomainHealthState::Banned,
+                    Some(now + Duration::minutes(DEFAULT_BAN_TTL_MINS)),
+                )
             } else {
                 DomainTransition::err(1, 0, s, DomainHealthState::Degraded, None)
             }
@@ -172,7 +189,13 @@ fn transition_domain_health(
             tracker.reset(key);
             let s = prev_streak + 1;
             if prev_state == DomainHealthState::HalfOpen || s >= BAN_STREAK_THRESHOLD + 2 {
-                DomainTransition::err(0, 1, s, DomainHealthState::Banned, Some(now + Duration::minutes(RATE_LIMIT_BAN_TTL_MINS)))
+                DomainTransition::err(
+                    0,
+                    1,
+                    s,
+                    DomainHealthState::Banned,
+                    Some(now + Duration::minutes(RATE_LIMIT_BAN_TTL_MINS)),
+                )
             } else {
                 DomainTransition::err(0, 1, s, DomainHealthState::Degraded, None)
             }
@@ -181,160 +204,46 @@ fn transition_domain_health(
     }
 }
 
+struct AggregatedDomainUpdate {
+    state: DomainHealthState,
+    banned_until: Option<DateTime<Utc>>,
+    fail_streak: i64,
+    ewma_latency_ms: Option<f64>,
+    delta_403: i64,
+    delta_429: i64,
+    delta_200: i64,
+    last_error_code: Option<String>,
+}
+
+struct NewlyBannedEvent {
+    proxy_id: String,
+    slot_id: String,
+    domain: String,
+    streak: i64,
+    code: String,
+    ban_until: Option<DateTime<Utc>>,
+}
+
+struct TelemetryBatchPlan {
+    dirty: HashMap<(String, String), AggregatedDomainUpdate>,
+    payment_required_hits: Vec<(String, String, String)>,
+    newly_banned: Vec<NewlyBannedEvent>,
+    recovered_domains: Vec<(String, String)>,
+    processed: usize,
+}
+
 impl Store {
-    /// Manually bans or unbans a proxy on a specific domain (leaving all other domains unaffected!).
-    pub async fn set_domain_ban(
+    fn aggregate_telemetry_events(
         &self,
-        proxy_id: &str,
-        domain_key: &str,
-        banned: bool,
-        ttl_minutes: Option<i64>,
-        reason: &str,
-    ) -> Result<()> {
-        let domain = normalize_domain_key(domain_key);
-        if banned {
-            let until = ttl_minutes.map(|m| Utc::now() + Duration::minutes(m.max(1)));
-            self.upsert_domain_health(
-                proxy_id,
-                &domain,
-                DomainHealthState::Banned,
-                until,
-                BAN_STREAK_THRESHOLD,
-                None,
-                0,
-                0,
-                0,
-                0,
-                Some(reason),
-            )
-            .await?;
-            let proxy_name = self
-                .get_proxy_view(proxy_id)
-                .await?
-                .map(|p| format!("{}:{}", p.host, p.port))
-                .unwrap_or_else(|| proxy_id.to_string());
-            if let Some(mins) = ttl_minutes {
-                let mins = mins.max(1);
-                self.create_alert_i18n(
-                    "domain_banned",
-                    AlertSeverity::Warning,
-                    Some(proxy_id),
-                    None,
-                    Some(&domain),
-                    &format!(
-                        "{} paused for {} min on {} ({}) — other sites unaffected",
-                        proxy_name, mins, domain, reason
-                    ),
-                    "alert.domain_banned_manual_ttl",
-                    serde_json::json!({
-                        "proxy": proxy_name,
-                        "minutes": mins,
-                        "domain": domain,
-                        "reason": reason,
-                    }),
-                )
-                .await?;
-            } else {
-                self.create_alert_i18n(
-                    "domain_banned",
-                    AlertSeverity::Warning,
-                    Some(proxy_id),
-                    None,
-                    Some(&domain),
-                    &format!(
-                        "{} paused on {} ({}) — other sites unaffected",
-                        proxy_name, domain, reason
-                    ),
-                    "alert.domain_banned_manual",
-                    serde_json::json!({
-                        "proxy": proxy_name,
-                        "domain": domain,
-                        "reason": reason,
-                    }),
-                )
-                .await?;
-            }
-            self.record_event(
-                "domain_banned",
-                Some(proxy_id),
-                None,
-                Some(&domain),
-                reason,
-            )
-            .await?;
-            self.reconcile_slots_after_domain_ban(proxy_id, &domain, reason, until)
-                .await?;
-        } else {
-            self.recovery_streaks
-                .reset(&(proxy_id.to_string(), domain.clone()));
-            self.upsert_domain_health(
-                proxy_id,
-                &domain,
-                DomainHealthState::Healthy,
-                None,
-                0,
-                None,
-                0,
-                0,
-                0,
-                0,
-                Some("manual_unban"),
-            )
-            .await?;
-            let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
-            self.record_event(
-                "domain_unbanned",
-                Some(proxy_id),
-                None,
-                Some(&domain),
-                "Manually unbanned",
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// Processes async L7 telemetry batches sent off the sniper hot path (`403`, `429`, `200`, `latency_ms`).
-    /// - Safely skips events where `status_code` is `None` (e.g., transport timeouts without an HTTP status).
-    /// - Aggregates all events per `(proxy_id, domain_key)` in memory and flushes them in a SINGLE SQLite
-    ///   transaction so 100+ event batches commit in ~1-2 ms instead of 200+ autocommit round-trips.
-    pub async fn ingest_telemetry_batch(&self, events: &[TelemetryEventInput]) -> Result<usize> {
-        if events.is_empty() {
-            return Ok(0);
-        }
-
-        let slots: HashMap<String, _> = self
-            .list_slots()
-            .await?
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-
-        // Preload existing domain health rows in 1 SELECT instead of N per-event queries.
-        let health_cache: HashMap<(String, String), crate::models::DomainHealthView> = self
-            .list_all_domain_health_flat()
-            .await?
-            .into_iter()
-            .map(|h| ((h.proxy_id.clone(), h.domain_key.clone()), h))
-            .collect();
-
-        struct AggregatedDomainUpdate {
-            state: DomainHealthState,
-            banned_until: Option<chrono::DateTime<Utc>>,
-            fail_streak: i64,
-            ewma_latency_ms: Option<f64>,
-            delta_403: i64,
-            delta_429: i64,
-            delta_200: i64,
-            last_error_code: Option<String>,
-        }
-
+        events: &[TelemetryEventInput],
+        slots: &HashMap<String, crate::models::SlotView>,
+        health_cache: &HashMap<(String, String), DomainHealthView>,
+    ) -> TelemetryBatchPlan {
         let mut dirty: HashMap<(String, String), AggregatedDomainUpdate> = HashMap::new();
-        let mut payment_required_hits: Vec<(String, String, String)> = Vec::new();
-        let mut newly_banned: Vec<(String, String, String, i64, String, Option<DateTime<Utc>>)> =
-            Vec::new();
-        let mut recovered_domains: Vec<(String, String)> = Vec::new();
-        let mut seen_payment_proxies: HashSet<String> = HashSet::new();
+        let mut payment_required_hits = Vec::new();
+        let mut newly_banned = Vec::new();
+        let mut recovered_domains = Vec::new();
+        let mut seen_payment_proxies = HashSet::new();
         let mut processed = 0usize;
         let now_dt = Utc::now();
 
@@ -349,20 +258,25 @@ impl Store {
             if domain.is_empty() {
                 continue;
             }
-            let proxy_id = slot
+            let Some(proxy_id) = slot
                 .domain_overrides
                 .iter()
                 .find(|o| o.domain_key == domain)
                 .map(|o| o.proxy_id.clone())
-                .or_else(|| slot.primary_proxy_id.clone());
-            let Some(proxy_id) = proxy_id else {
+                .or_else(|| slot.primary_proxy_id.clone())
+            else {
                 continue;
             };
 
             let key = (proxy_id.clone(), domain.clone());
             let (prev_state, prev_banned_until, prev_streak, prev_ewma) =
                 if let Some(cur) = dirty.get(&key) {
-                    (cur.state, cur.banned_until, cur.fail_streak, cur.ewma_latency_ms)
+                    (
+                        cur.state,
+                        cur.banned_until,
+                        cur.fail_streak,
+                        cur.ewma_latency_ms,
+                    )
                 } else if let Some(h) = health_cache.get(&key) {
                     (h.state, h.banned_until, h.fail_streak, h.ewma_latency_ms)
                 } else {
@@ -385,11 +299,7 @@ impl Store {
                 &self.recovery_streaks,
             );
             if tr.is_payment_required && seen_payment_proxies.insert(proxy_id.clone()) {
-                payment_required_hits.push((
-                    proxy_id.clone(),
-                    ev.slot_id.clone(),
-                    domain.clone(),
-                ));
+                payment_required_hits.push((proxy_id.clone(), ev.slot_id.clone(), domain.clone()));
             }
             let code_str = ev
                 .error_code
@@ -398,14 +308,14 @@ impl Store {
 
             if tr.new_state == DomainHealthState::Banned && prev_state != DomainHealthState::Banned
             {
-                newly_banned.push((
-                    proxy_id.clone(),
-                    ev.slot_id.clone(),
-                    domain.clone(),
-                    tr.new_streak,
-                    code_str.clone(),
-                    tr.banned_until,
-                ));
+                newly_banned.push(NewlyBannedEvent {
+                    proxy_id: proxy_id.clone(),
+                    slot_id: ev.slot_id.clone(),
+                    domain: domain.clone(),
+                    streak: tr.new_streak,
+                    code: code_str.clone(),
+                    ban_until: tr.banned_until,
+                });
             } else if tr.new_state == DomainHealthState::Healthy
                 && prev_state != DomainHealthState::Healthy
             {
@@ -436,15 +346,20 @@ impl Store {
             processed += 1;
         }
 
-        if dirty.is_empty() && payment_required_hits.is_empty() {
-            return Ok(processed);
+        TelemetryBatchPlan {
+            dirty,
+            payment_required_hits,
+            newly_banned,
+            recovered_domains,
+            processed,
         }
+    }
 
-        // Flush all aggregated updates in ONE single SQLite transaction.
+    async fn flush_telemetry_tx(&self, plan: &TelemetryBatchPlan) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
 
-        for (proxy_id, _, _) in &payment_required_hits {
+        for (proxy_id, _, _) in &plan.payment_required_hits {
             sqlx::query("UPDATE proxies SET status = ?, updated_at = ? WHERE id = ?")
                 .bind(ProxyStatus::PaymentRequired.as_str())
                 .bind(&now)
@@ -453,7 +368,7 @@ impl Store {
                 .await?;
         }
 
-        for ((proxy_id, domain), upd) in &dirty {
+        for ((proxy_id, domain), upd) in &plan.dirty {
             sqlx::query(
                 r#"INSERT INTO proxy_domain_health (
                     proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
@@ -489,79 +404,211 @@ impl Store {
         }
 
         tx.commit().await?;
-        drop(health_cache);
+        Ok(())
+    }
 
-        // Auto-resolve stale domain_banned alerts once a domain recovers with 200 OK.
-        for (proxy_id, domain) in recovered_domains {
+    async fn emit_telemetry_side_effects(&self, plan: TelemetryBatchPlan) -> Result<()> {
+        for (proxy_id, domain) in plan.recovered_domains {
             let _ = self.resolve_proxy_domain_alerts(&proxy_id, &domain).await;
         }
-
-        // Post-commit alerts and per-domain slot failover (only runs on rare ban / 402 transitions).
-        if !payment_required_hits.is_empty() || !newly_banned.is_empty() {
-            let proxy_names: HashMap<String, String> = self
-                .list_proxies()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| (p.id, format!("{}:{}", p.host, p.port)))
-                .collect();
-
-            for (proxy_id, slot_id, domain) in payment_required_hits {
-                let pname = proxy_names
-                    .get(&proxy_id)
-                    .map(String::as_str)
-                    .unwrap_or(&proxy_id);
-                self.create_alert_i18n(
-                    "payment_required",
-                    AlertSeverity::Critical,
-                    Some(&proxy_id),
-                    Some(&slot_id),
-                    Some(&domain),
-                    &format!(
-                        "{} returned HTTP 402 (provider balance or quota exhausted)",
-                        pname
-                    ),
-                    "alert.payment_required_telemetry",
-                    serde_json::json!({ "proxy": pname }),
-                )
-                .await?;
-            }
-
-            for (proxy_id, slot_id, domain, streak, code_str, ban_until) in newly_banned {
-                let pname = proxy_names
-                    .get(&proxy_id)
-                    .map(String::as_str)
-                    .unwrap_or(&proxy_id);
-                let ttl_min = if code_str == "http_429" {
-                    RATE_LIMIT_BAN_TTL_MINS
-                } else {
-                    DEFAULT_BAN_TTL_MINS
-                };
-                self.create_alert_i18n(
-                    "domain_banned",
-                    AlertSeverity::Warning,
-                    Some(&proxy_id),
-                    Some(&slot_id),
-                    Some(&domain),
-                    &format!(
-                        "{} received {}x {} from {} — paused for {} min on this domain (other sites unaffected)",
-                        pname, streak, code_str, domain, ttl_min
-                    ),
-                    "alert.domain_banned_auto",
-                    serde_json::json!({
-                        "proxy": pname,
-                        "streak": streak,
-                        "code": code_str,
-                        "domain": domain,
-                        "minutes": ttl_min,
-                    }),
-                )
-                .await?;
-                self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str, ban_until)
-                    .await?;
-            }
+        if plan.payment_required_hits.is_empty() && plan.newly_banned.is_empty() {
+            return Ok(());
         }
 
+        let proxy_names: HashMap<String, String> = self
+            .list_proxies()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, format!("{}:{}", p.host, p.port)))
+            .collect();
+
+        for (proxy_id, slot_id, domain) in plan.payment_required_hits {
+            let pname = proxy_names
+                .get(&proxy_id)
+                .map(String::as_str)
+                .unwrap_or(&proxy_id);
+            let msg = format!("{pname} returned HTTP 402 (provider balance or quota exhausted)");
+            self.create_alert_i18n(
+                AlertInput::new("payment_required", AlertSeverity::Critical, &msg)
+                    .with_proxy(&proxy_id)
+                    .with_slot(&slot_id)
+                    .with_domain(&domain)
+                    .with_i18n(
+                        "alert.payment_required_telemetry",
+                        serde_json::json!({ "proxy": pname }),
+                    ),
+            )
+            .await?;
+        }
+
+        for ev in plan.newly_banned {
+            let pname = proxy_names
+                .get(&ev.proxy_id)
+                .map(String::as_str)
+                .unwrap_or(&ev.proxy_id);
+            let ttl_min = if ev.code == "http_429" {
+                RATE_LIMIT_BAN_TTL_MINS
+            } else {
+                DEFAULT_BAN_TTL_MINS
+            };
+            let msg = format!(
+                "{} received {}x {} from {} — paused for {} min on this domain (other sites unaffected)",
+                pname, ev.streak, ev.code, ev.domain, ttl_min
+            );
+            self.create_alert_i18n(
+                AlertInput::new("domain_banned", AlertSeverity::Warning, &msg)
+                    .with_proxy(&ev.proxy_id)
+                    .with_slot(&ev.slot_id)
+                    .with_domain(&ev.domain)
+                    .with_i18n(
+                        "alert.domain_banned_auto",
+                        serde_json::json!({
+                            "proxy": pname,
+                            "streak": ev.streak,
+                            "code": ev.code,
+                            "domain": ev.domain,
+                            "minutes": ttl_min,
+                        }),
+                    ),
+            )
+            .await?;
+            self.reconcile_slots_after_domain_ban(&ev.proxy_id, &ev.domain, &ev.code, ev.ban_until)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Manually bans or unbans a proxy on a specific domain (leaving all other domains unaffected!).
+    pub async fn set_domain_ban(
+        &self,
+        proxy_id: &str,
+        domain_key: &str,
+        banned: bool,
+        ttl_minutes: Option<i64>,
+        reason: &str,
+    ) -> Result<()> {
+        let domain = normalize_domain_key(domain_key);
+        if banned {
+            let until = ttl_minutes.map(|m| Utc::now() + Duration::minutes(m.max(1)));
+            self.upsert_domain_health(DomainHealthUpdate {
+                proxy_id,
+                domain_key: &domain,
+                state: DomainHealthState::Banned,
+                banned_until: until,
+                fail_streak: BAN_STREAK_THRESHOLD,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 0,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some(reason),
+            })
+            .await?;
+            let proxy_name = self
+                .get_proxy_view(proxy_id)
+                .await?
+                .map(|p| format!("{}:{}", p.host, p.port))
+                .unwrap_or_else(|| proxy_id.to_string());
+            if let Some(mins) = ttl_minutes {
+                let mins = mins.max(1);
+                let msg = format!(
+                    "{proxy_name} paused for {mins} min on {domain} ({reason}) — other sites unaffected"
+                );
+                self.create_alert_i18n(
+                    AlertInput::new("domain_banned", AlertSeverity::Warning, &msg)
+                        .with_proxy(proxy_id)
+                        .with_domain(&domain)
+                        .with_i18n(
+                            "alert.domain_banned_manual_ttl",
+                            serde_json::json!({
+                                "proxy": proxy_name,
+                                "minutes": mins,
+                                "domain": domain,
+                                "reason": reason,
+                            }),
+                        ),
+                )
+                .await?;
+            } else {
+                let msg =
+                    format!("{proxy_name} paused on {domain} ({reason}) — other sites unaffected");
+                self.create_alert_i18n(
+                    AlertInput::new("domain_banned", AlertSeverity::Warning, &msg)
+                        .with_proxy(proxy_id)
+                        .with_domain(&domain)
+                        .with_i18n(
+                            "alert.domain_banned_manual",
+                            serde_json::json!({
+                                "proxy": proxy_name,
+                                "domain": domain,
+                                "reason": reason,
+                            }),
+                        ),
+                )
+                .await?;
+            }
+            self.record_event("domain_banned", Some(proxy_id), None, Some(&domain), reason)
+                .await?;
+            self.reconcile_slots_after_domain_ban(proxy_id, &domain, reason, until)
+                .await?;
+        } else {
+            self.recovery_streaks
+                .reset(&(proxy_id.to_string(), domain.clone()));
+            self.upsert_domain_health(DomainHealthUpdate {
+                proxy_id,
+                domain_key: &domain,
+                state: DomainHealthState::Healthy,
+                banned_until: None,
+                fail_streak: 0,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 0,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some("manual_unban"),
+            })
+            .await?;
+            let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
+            self.record_event(
+                "domain_unbanned",
+                Some(proxy_id),
+                None,
+                Some(&domain),
+                "Manually unbanned",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Processes async L7 telemetry batches sent off the sniper hot path (`403`, `429`, `200`, `latency_ms`).
+    /// Aggregates per `(proxy_id, domain_key)` in memory and commits in a single SQLite transaction.
+    pub async fn ingest_telemetry_batch(&self, events: &[TelemetryEventInput]) -> Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let slots: HashMap<String, _> = self
+            .list_slots()
+            .await?
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let health_cache: HashMap<(String, String), DomainHealthView> = self
+            .list_all_domain_health_flat()
+            .await?
+            .into_iter()
+            .map(|h| ((h.proxy_id.clone(), h.domain_key.clone()), h))
+            .collect();
+
+        let plan = self.aggregate_telemetry_events(events, &slots, &health_cache);
+        let processed = plan.processed;
+        if plan.dirty.is_empty() && plan.payment_required_hits.is_empty() {
+            return Ok(processed);
+        }
+        self.flush_telemetry_tx(&plan).await?;
+        drop(health_cache);
+        self.emit_telemetry_side_effects(plan).await?;
         Ok(processed)
     }
 
@@ -576,15 +623,15 @@ impl Store {
         if is_payment_required {
             self.set_proxy_status(proxy_id, ProxyStatus::PaymentRequired)
                 .await?;
+            let msg = format!("Upstream {proxy_id} rejected CONNECT with 402 Payment Required");
             self.create_alert_i18n(
-                "payment_required",
-                AlertSeverity::Critical,
-                Some(proxy_id),
-                None,
-                Some(domain_key),
-                &format!("Upstream {} rejected CONNECT with 402 Payment Required", proxy_id),
-                "alert.payment_required_connect",
-                serde_json::json!({ "proxy": proxy_id }),
+                AlertInput::new("payment_required", AlertSeverity::Critical, &msg)
+                    .with_proxy(proxy_id)
+                    .with_domain(domain_key)
+                    .with_i18n(
+                        "alert.payment_required_connect",
+                        serde_json::json!({ "proxy": proxy_id }),
+                    ),
             )
             .await?;
             return Ok(());
@@ -600,19 +647,19 @@ impl Store {
         } else {
             (DomainHealthState::Degraded, None)
         };
-        self.upsert_domain_health(
+        self.upsert_domain_health(DomainHealthUpdate {
             proxy_id,
             domain_key,
             state,
-            until,
-            streak,
-            None,
-            1,
-            0,
-            0,
-            0,
-            Some(error_code),
-        )
+            banned_until: until,
+            fail_streak: streak,
+            ewma_latency_ms: None,
+            delta_l4: 1,
+            delta_403: 0,
+            delta_429: 0,
+            delta_200: 0,
+            last_error_code: Some(error_code),
+        })
         .await?;
         Ok(())
     }
@@ -638,19 +685,19 @@ impl Store {
             200,
             &self.recovery_streaks,
         );
-        self.upsert_domain_health(
+        self.upsert_domain_health(DomainHealthUpdate {
             proxy_id,
-            &domain,
-            tr.new_state,
-            tr.banned_until,
-            tr.new_streak,
-            None,
-            0,
-            0,
-            0,
-            0,
-            None,
-        )
+            domain_key: &domain,
+            state: tr.new_state,
+            banned_until: tr.banned_until,
+            fail_streak: tr.new_streak,
+            ewma_latency_ms: None,
+            delta_l4: 0,
+            delta_403: 0,
+            delta_429: 0,
+            delta_200: 0,
+            last_error_code: None,
+        })
         .await?;
         if tr.new_state == DomainHealthState::Healthy {
             let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
@@ -755,29 +802,29 @@ impl Store {
         let health_rows = self.list_all_domain_health_flat().await?;
         for h in health_rows {
             if h.state == DomainHealthState::Banned {
-                if let Some(until) = h.banned_until {
-                    if until <= now {
-                        self.recovery_streaks
-                            .reset(&(h.proxy_id.clone(), h.domain_key.clone()));
-                        self.upsert_domain_health(
-                            &h.proxy_id,
-                            &h.domain_key,
-                            DomainHealthState::HalfOpen,
-                            None,
-                            0,
-                            None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some("ban_ttl_expired"),
-                        )
-                        .await?;
-                        let _ = self
-                            .resolve_proxy_domain_alerts(&h.proxy_id, &h.domain_key)
-                            .await;
-                        changed = true;
-                    }
+                if let Some(until) = h.banned_until
+                    && until <= now
+                {
+                    self.recovery_streaks
+                        .reset(&(h.proxy_id.clone(), h.domain_key.clone()));
+                    self.upsert_domain_health(DomainHealthUpdate {
+                        proxy_id: &h.proxy_id,
+                        domain_key: &h.domain_key,
+                        state: DomainHealthState::HalfOpen,
+                        banned_until: None,
+                        fail_streak: 0,
+                        ewma_latency_ms: None,
+                        delta_l4: 0,
+                        delta_403: 0,
+                        delta_429: 0,
+                        delta_200: 0,
+                        last_error_code: Some("ban_ttl_expired"),
+                    })
+                    .await?;
+                    let _ = self
+                        .resolve_proxy_domain_alerts(&h.proxy_id, &h.domain_key)
+                        .await;
+                    changed = true;
                 }
             } else if matches!(
                 h.state,
@@ -786,19 +833,19 @@ impl Store {
             {
                 self.recovery_streaks
                     .reset(&(h.proxy_id.clone(), h.domain_key.clone()));
-                self.upsert_domain_health(
-                    &h.proxy_id,
-                    &h.domain_key,
-                    DomainHealthState::Healthy,
-                    None,
-                    0,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                )
+                self.upsert_domain_health(DomainHealthUpdate {
+                    proxy_id: &h.proxy_id,
+                    domain_key: &h.domain_key,
+                    state: DomainHealthState::Healthy,
+                    banned_until: None,
+                    fail_streak: 0,
+                    ewma_latency_ms: None,
+                    delta_l4: 0,
+                    delta_403: 0,
+                    delta_429: 0,
+                    delta_200: 0,
+                    last_error_code: None,
+                })
                 .await?;
                 let _ = self
                     .resolve_proxy_domain_alerts(&h.proxy_id, &h.domain_key)
@@ -830,15 +877,11 @@ impl Store {
                 if exp <= now && p.status != ProxyStatus::Expired {
                     self.set_proxy_status(&p.id, ProxyStatus::Expired).await?;
                     let addr = format!("{}:{}", p.host, p.port);
+                    let msg = format!("Proxy {addr} has expired");
                     self.create_alert_i18n(
-                        "expired",
-                        AlertSeverity::Critical,
-                        Some(&p.id),
-                        None,
-                        None,
-                        &format!("Proxy {} has expired", addr),
-                        "alert.proxy_expired",
-                        serde_json::json!({ "proxy": addr }),
+                        AlertInput::new("expired", AlertSeverity::Critical, &msg)
+                            .with_proxy(&p.id)
+                            .with_i18n("alert.proxy_expired", serde_json::json!({ "proxy": addr })),
                     )
                     .await?;
                     changed = true;
@@ -860,15 +903,14 @@ impl Store {
                         AlertSeverity::Warning
                     };
                     let addr = format!("{}:{}", p.host, p.port);
+                    let msg = format!("Proxy {addr} expires in ~{hours}h");
                     self.create_alert_i18n(
-                        "expiring_soon",
-                        sev,
-                        Some(&p.id),
-                        None,
-                        None,
-                        &format!("Proxy {} expires in ~{}h", addr, hours),
-                        "alert.proxy_expiring_soon",
-                        serde_json::json!({ "proxy": addr, "hours": hours }),
+                        AlertInput::new("expiring_soon", sev, &msg)
+                            .with_proxy(&p.id)
+                            .with_i18n(
+                                "alert.proxy_expiring_soon",
+                                serde_json::json!({ "proxy": addr, "hours": hours }),
+                            ),
                     )
                     .await?;
                 }
@@ -964,11 +1006,19 @@ mod tests {
         assert_eq!(processed, 103);
 
         let pid = slot.primary_proxy_id.as_deref().unwrap();
-        let h1 = store.get_domain_health(pid, "api.one.example").await.unwrap().unwrap();
+        let h1 = store
+            .get_domain_health(pid, "api.one.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h1.state, DomainHealthState::Healthy);
         assert_eq!(h1.l7_200_1h, 100);
 
-        let h2 = store.get_domain_health(pid, "api.two.example").await.unwrap().unwrap();
+        let h2 = store
+            .get_domain_health(pid, "api.two.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h2.state, DomainHealthState::Banned);
         assert_eq!(h2.l7_403_1h, 3);
     }
@@ -1032,38 +1082,66 @@ mod tests {
             .unwrap();
 
         // Active ban ignores a stray 200 and preserves last_error_code.
-        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
-        let h_active = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        store
+            .ingest_telemetry_batch(std::slice::from_ref(&ok_ev))
+            .await
+            .unwrap();
+        let h_active = store
+            .get_domain_health(&pid, "shop.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h_active.state, DomainHealthState::Banned);
         assert_eq!(h_active.last_error_code.as_deref(), Some("waf_403"));
 
         // Move into HalfOpen directly; requires RECOVERY_SUCCESS_THRESHOLD consecutive 200s.
         store
-            .upsert_domain_health(
-                &pid,
-                "shop.example",
-                DomainHealthState::HalfOpen,
-                None,
-                0,
-                None,
-                0,
-                0,
-                0,
-                0,
-                Some("ban_ttl_expired"),
-            )
+            .upsert_domain_health(DomainHealthUpdate {
+                proxy_id: &pid,
+                domain_key: "shop.example",
+                state: DomainHealthState::HalfOpen,
+                banned_until: None,
+                fail_streak: 0,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 0,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some("ban_ttl_expired"),
+            })
             .await
             .unwrap();
-        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
-        let h1 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        store
+            .ingest_telemetry_batch(std::slice::from_ref(&ok_ev))
+            .await
+            .unwrap();
+        let h1 = store
+            .get_domain_health(&pid, "shop.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h1.state, DomainHealthState::HalfOpen);
 
-        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
-        let h2 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        store
+            .ingest_telemetry_batch(std::slice::from_ref(&ok_ev))
+            .await
+            .unwrap();
+        let h2 = store
+            .get_domain_health(&pid, "shop.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h2.state, DomainHealthState::HalfOpen);
 
-        store.ingest_telemetry_batch(&[ok_ev]).await.unwrap();
-        let h3 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        store
+            .ingest_telemetry_batch(std::slice::from_ref(&ok_ev))
+            .await
+            .unwrap();
+        let h3 = store
+            .get_domain_health(&pid, "shop.example")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(h3.state, DomainHealthState::Healthy);
 
         // Expired preflight_failover override is filtered from snapshot and pruned in housekeeping.
@@ -1115,9 +1193,18 @@ mod tests {
             .await
             .unwrap();
         let snap = store.compile_routing_snapshot(1).await.unwrap();
-        assert!(snap.proxies[&pid].recovering_domains.contains("telegram-mtproto"));
+        assert!(
+            snap.proxies[&pid]
+                .recovering_domains
+                .contains("telegram-mtproto")
+        );
 
-        assert!(store.record_l4_success(&pid, "telegram-mtproto").await.unwrap());
+        assert!(
+            store
+                .record_l4_success(&pid, "telegram-mtproto")
+                .await
+                .unwrap()
+        );
         let h_ok = store
             .get_domain_health(&pid, "telegram-mtproto")
             .await
@@ -1128,24 +1215,39 @@ mod tests {
 
         // 2. L4 ban -> HalfOpen requires RECOVERY_SUCCESS_THRESHOLD consecutive L4 successes.
         store
-            .upsert_domain_health(
-                &pid,
-                "musicbrainz.org",
-                DomainHealthState::HalfOpen,
-                None,
-                0,
-                None,
-                3,
-                0,
-                0,
-                0,
-                Some("ban_ttl_expired"),
-            )
+            .upsert_domain_health(DomainHealthUpdate {
+                proxy_id: &pid,
+                domain_key: "musicbrainz.org",
+                state: DomainHealthState::HalfOpen,
+                banned_until: None,
+                fail_streak: 0,
+                ewma_latency_ms: None,
+                delta_l4: 3,
+                delta_403: 0,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some("ban_ttl_expired"),
+            })
             .await
             .unwrap();
-        assert!(!store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
-        assert!(!store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
-        assert!(store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
+        assert!(
+            !store
+                .record_l4_success(&pid, "musicbrainz.org")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_l4_success(&pid, "musicbrainz.org")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_l4_success(&pid, "musicbrainz.org")
+                .await
+                .unwrap()
+        );
         let h_ho = store
             .get_domain_health(&pid, "musicbrainz.org")
             .await
@@ -1155,24 +1257,33 @@ mod tests {
 
         // 3. L7 403 Degraded MUST NOT be healed by an L4 TCP connect success.
         store
-            .upsert_domain_health(
-                &pid,
-                "portal-market.com",
-                DomainHealthState::Degraded,
-                None,
-                1,
-                None,
-                0,
-                1,
-                0,
-                0,
-                Some("http_403"),
-            )
+            .upsert_domain_health(DomainHealthUpdate {
+                proxy_id: &pid,
+                domain_key: "portal-market.com",
+                state: DomainHealthState::Degraded,
+                banned_until: None,
+                fail_streak: 1,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 1,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some("http_403"),
+            })
             .await
             .unwrap();
         let snap2 = store.compile_routing_snapshot(2).await.unwrap();
-        assert!(!snap2.proxies[&pid].recovering_domains.contains("portal-market.com"));
-        assert!(!store.record_l4_success(&pid, "portal-market.com").await.unwrap());
+        assert!(
+            !snap2.proxies[&pid]
+                .recovering_domains
+                .contains("portal-market.com")
+        );
+        assert!(
+            !store
+                .record_l4_success(&pid, "portal-market.com")
+                .await
+                .unwrap()
+        );
         let h_l7 = store
             .get_domain_health(&pid, "portal-market.com")
             .await
@@ -1238,19 +1349,19 @@ mod tests {
             .await
             .unwrap();
         store
-            .upsert_domain_health(
-                &pid,
-                "stale-halfopen.example",
-                DomainHealthState::HalfOpen,
-                None,
-                0,
-                None,
-                0,
-                1,
-                0,
-                0,
-                Some("ban_ttl_expired"),
-            )
+            .upsert_domain_health(DomainHealthUpdate {
+                proxy_id: &pid,
+                domain_key: "stale-halfopen.example",
+                state: DomainHealthState::HalfOpen,
+                banned_until: None,
+                fail_streak: 0,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 1,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: Some("ban_ttl_expired"),
+            })
             .await
             .unwrap();
 
@@ -1265,14 +1376,21 @@ mod tests {
 
         // Legacy null-TTL preflight_failover override (stale) vs manual null-TTL override (must stay).
         store
-            .upsert_slot_domain_override(&slot.id, "auto.example", &backup_id, "preflight_failover", None)
+            .upsert_slot_domain_override(
+                &slot.id,
+                "auto.example",
+                &backup_id,
+                "preflight_failover",
+                None,
+            )
             .await
             .unwrap();
         store
             .upsert_slot_domain_override(&slot.id, "manual.example", &backup_id, "manual", None)
             .await
             .unwrap();
-        let old_ov_ts = (Utc::now() - Duration::minutes(PREFLIGHT_OVERRIDE_TTL_MINS + 5)).to_rfc3339();
+        let old_ov_ts =
+            (Utc::now() - Duration::minutes(PREFLIGHT_OVERRIDE_TTL_MINS + 5)).to_rfc3339();
         sqlx::query("UPDATE slot_domain_overrides SET created_at = ?")
             .bind(&old_ov_ts)
             .execute(&store.pool)
@@ -1282,15 +1400,30 @@ mod tests {
         assert!(store.run_housekeeping().await.unwrap());
 
         assert_eq!(
-            store.get_domain_health(&pid, "stale-degraded.example").await.unwrap().unwrap().state,
+            store
+                .get_domain_health(&pid, "stale-degraded.example")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             DomainHealthState::Healthy
         );
         assert_eq!(
-            store.get_domain_health(&pid, "stale-halfopen.example").await.unwrap().unwrap().state,
+            store
+                .get_domain_health(&pid, "stale-halfopen.example")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             DomainHealthState::Healthy
         );
         assert_eq!(
-            store.get_domain_health(&pid, "fresh-degraded.example").await.unwrap().unwrap().state,
+            store
+                .get_domain_health(&pid, "fresh-degraded.example")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
             DomainHealthState::Degraded
         );
 

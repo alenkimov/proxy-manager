@@ -30,6 +30,7 @@ export const ru = {
   'common.create': 'Создать',
   'common.reset': 'Сбросить',
   'common.copied': 'Скопировано',
+  'common.clipboardFailed': 'Буфер обмена недоступен',
   'common.copyUrl': 'Скопировать URL',
   'common.error': 'Ошибка: {message}',
   'common.any': 'любые',

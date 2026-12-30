@@ -45,7 +45,7 @@ The Control Plane listens on `PM_BIND_UI` (default `http://127.0.0.1:8090`). All
 | `GET /api/v1/slots` | List all allocated slots with ready-to-use `http_proxy_url` and `socks5_proxy_url`. |
 | `POST /api/v1/slots/ensure` | Idempotently allocate or return the sticky slot for `(project, external_identity_id)`. |
 | `DELETE /api/v1/slots/{id}` | Cancel active tunnels on slot, delete slot, and reload snapshot. |
-| `POST /api/v1/slots/{id}/swap` | 1-click hot-swap slot to `target_proxy_id` (or best ranked replacement) with optional `cancel_active_tunnels` (default `true`). |
+| `POST /api/v1/slots/{id}/swap` | 1-click hot-swap slot to `target_proxy_id` (or best ranked replacement) with optional `cancel_active_tunnels` (default `false`, `DrainNewOnly`). |
 | `POST /api/v1/slots/{id}/lease` | Optional direct upstream credential escape hatch (`403` unless `project.allow_direct_credentials == true`; 300 s TTL). |
 
 ### Telemetry, Alerts, Providers & Settings

@@ -7,8 +7,8 @@ use rustls::{ClientConfig, RootCertStore};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -71,9 +71,13 @@ fn upstream_tls_config() -> Arc<ClientConfig> {
         .get_or_init(|| {
             let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             // Use rustls crate-feature provider (ring) so HTTPS upstreams work without global init.
-            let cfg = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let cfg = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports TLS 1.2/1.3 default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             Arc::new(cfg)
         })
         .clone()
@@ -205,11 +209,12 @@ pub async fn dial_single_upstream(
         }
         ProxyProtocol::Https => {
             // Complete TLS before sending HTTP CONNECT so Proxy-Authorization never traverses cleartext TCP.
-            let server_name = ServerName::try_from(proxy.host.clone()).map_err(|e| UpstreamError {
-                code: "tls_invalid_server_name".to_string(),
-                is_payment_required: false,
-                message: e.to_string(),
-            })?;
+            let server_name =
+                ServerName::try_from(proxy.host.clone()).map_err(|e| UpstreamError {
+                    code: "tls_invalid_server_name".to_string(),
+                    is_payment_required: false,
+                    message: e.to_string(),
+                })?;
             let connector = TlsConnector::from(upstream_tls_config());
             let mut tls = connector
                 .connect(server_name, tcp)

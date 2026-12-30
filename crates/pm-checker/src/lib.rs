@@ -8,24 +8,19 @@ use crate::probe::{run_tier0_probe, run_tier3_domain_probe, status_from_probe};
 use anyhow::Result;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
-use pm_core::db::Store;
+use pm_core::db::{AlertInput, DomainHealthUpdate, Store};
 use pm_core::models::{AlertSeverity, DomainHealthState, ProxyIntelView, ProxyStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckTier {
     Tier0Liveness,
+    #[default]
     Tier1Intel,
     Tier2Fraud,
     Tier3Domains,
-}
-
-impl Default for CheckTier {
-    fn default() -> Self {
-        Self::Tier1Intel
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,14 +73,16 @@ impl CheckerService {
                 .await?;
             self.store
                 .create_alert_i18n(
-                    "payment_required",
-                    AlertSeverity::Critical,
-                    Some(proxy_id),
-                    None,
-                    None,
-                    &format!("Check detected HTTP 402 on proxy '{}'", raw.label),
-                    "alert.payment_required_check",
-                    serde_json::json!({ "label": raw.label }),
+                    AlertInput::new(
+                        "payment_required",
+                        AlertSeverity::Critical,
+                        &format!("Check detected HTTP 402 on proxy '{}'", raw.label),
+                    )
+                    .with_proxy(proxy_id)
+                    .with_i18n(
+                        "alert.payment_required_check",
+                        serde_json::json!({ "label": raw.label }),
+                    ),
                 )
                 .await?;
         } else if raw.status != ProxyStatus::Disabled && raw.status != ProxyStatus::Expired {
@@ -132,19 +129,19 @@ impl CheckerService {
                     DomainHealthState::Degraded
                 };
                 self.store
-                    .upsert_domain_health(
+                    .upsert_domain_health(DomainHealthUpdate {
                         proxy_id,
-                        d,
+                        domain_key: d,
                         state,
-                        None,
-                        if d_res.ok { 0 } else { 1 },
-                        d_res.latency_ms,
-                        0,
-                        if d_res.status_code == Some(403) { 1 } else { 0 },
-                        if d_res.status_code == Some(429) { 1 } else { 0 },
-                        if d_res.ok { 1 } else { 0 },
-                        d_res.error.as_deref(),
-                    )
+                        banned_until: None,
+                        fail_streak: if d_res.ok { 0 } else { 1 },
+                        ewma_latency_ms: d_res.latency_ms,
+                        delta_l4: 0,
+                        delta_403: if d_res.status_code == Some(403) { 1 } else { 0 },
+                        delta_429: if d_res.status_code == Some(429) { 1 } else { 0 },
+                        delta_200: if d_res.ok { 1 } else { 0 },
+                        last_error_code: d_res.error.as_deref(),
+                    })
                     .await?;
             }
         }

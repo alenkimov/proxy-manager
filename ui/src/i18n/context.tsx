@@ -50,11 +50,14 @@ export function I18nProvider({ children }: { children: ReactNode }) {
             }
           }
         } else if (stored !== serverLocale) {
-          api.setLocale(stored).catch(() => {});
+          api.setLocale(stored).catch((err) => {
+            console.warn('Failed to push stored locale to server:', err);
+          });
         }
       })
-      .catch(() => {
+      .catch((err) => {
         // Offline or server not yet reachable — keep local preference.
+        console.warn('Failed to load locale from server:', err);
       });
     return () => {
       cancelled = true;
@@ -70,7 +73,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     } catch {
       // ignore
     }
-    api.setLocale(next).catch(() => {});
+    api.setLocale(next).catch((err) => {
+      console.warn('Failed to persist locale change to server:', err);
+    });
   }, []);
 
   const value = useMemo<I18nContextValue>(() => {

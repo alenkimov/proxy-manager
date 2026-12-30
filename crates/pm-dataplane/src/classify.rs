@@ -109,10 +109,11 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
                 let name_type = hs[sp];
                 let name_len = u16::from_be_bytes([hs[sp + 1], hs[sp + 2]]) as usize;
                 sp += 3;
-                if name_type == 0x00 && sp + name_len <= sp_end {
-                    if let Ok(host) = std::str::from_utf8(&hs[sp..sp + name_len]) {
-                        return Some(host.to_ascii_lowercase());
-                    }
+                if name_type == 0x00
+                    && sp + name_len <= sp_end
+                    && let Ok(host) = std::str::from_utf8(&hs[sp..sp + name_len])
+                {
+                    return Some(host.to_ascii_lowercase());
                 }
                 sp += name_len;
             }

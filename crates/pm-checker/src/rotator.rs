@@ -149,10 +149,25 @@ mod tests {
 
     #[test]
     fn ssrf_blocks_loopback_metadata_and_private_ips() {
-        assert!(is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), false));
-        assert!(is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true));
-        assert!(is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), false));
-        assert!(!is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), true));
-        assert!(!is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), false));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            false
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            true
+        ));
+        assert!(is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            false
+        ));
+        assert!(!is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            true
+        ));
+        assert!(!is_forbidden_ssrf_ip(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            false
+        ));
     }
 }

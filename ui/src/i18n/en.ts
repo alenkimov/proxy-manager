@@ -28,6 +28,7 @@ export const en = {
   'common.create': 'Create',
   'common.reset': 'Reset',
   'common.copied': 'Copied',
+  'common.clipboardFailed': 'Clipboard unavailable',
   'common.copyUrl': 'Copy URL',
   'common.error': 'Error: {message}',
   'common.any': 'any',

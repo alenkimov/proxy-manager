@@ -3,7 +3,9 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _, engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use rand::RngCore;
 use std::fs;
 use std::path::Path;
@@ -87,27 +89,30 @@ impl SecretVault {
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.key));
         let plaintext = cipher
             .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
-            .map_err(|_| anyhow::anyhow!("AES-256-GCM decryption failed (wrong master key or corrupted data)"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "AES-256-GCM decryption failed (wrong master key or corrupted data)"
+                )
+            })?;
         String::from_utf8(plaintext).context("decrypted secret is not valid UTF-8")
     }
 }
 
 fn parse_master_key(raw: &str) -> Result<[u8; 32]> {
-    if raw.len() == 64 {
-        if let Ok(bytes) = hex::decode(raw) {
-            if bytes.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                return Ok(arr);
-            }
-        }
+    if raw.len() == 64
+        && let Ok(bytes) = hex::decode(raw)
+        && bytes.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        return Ok(arr);
     }
-    if let Ok(bytes) = B64.decode(raw) {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            return Ok(arr);
-        }
+    if let Ok(bytes) = B64.decode(raw)
+        && bytes.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        return Ok(arr);
     }
     bail!("PM_MASTER_KEY must be 64 hex chars or 32-byte base64")
 }

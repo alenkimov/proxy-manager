@@ -4,24 +4,17 @@
     "max_file": 1200,
     "max_fn": 150
   },
-  "files_over_max": {
-    "crates/pm-core/src/db.rs": 1767,
-    "ui/src/components/ProxiesView.tsx": 3196
-  },
+  "files_over_max": {},
   "functions_over_max": {
-    "crates/pm-core/src/allocator.rs::rank_candidate_proxies": 236,
-    "crates/pm-core/src/db.rs::sync_provider_proxies": 200,
-    "crates/pm-core/src/health.rs::ingest_telemetry_batch": 229,
-    "crates/pm-dataplane/src/socks5.rs::handle_socks5_client": 183,
+    "crates/pm-core/src/allocator.rs::rank_candidate_proxies": 234,
+    "crates/pm-dataplane/src/socks5.rs::handle_socks5_client": 180,
     "crates/pm-dataplane/src/upstream.rs::handshake_socks5": 208,
     "crates/pm-server/src/main.rs::run": 154,
     "crates/pm-server/src/tray.rs::run_tray_loop": 153,
     "ui/src/App.tsx::App": 520,
-    "ui/src/components/CountryFlag.tsx::renderFlag": 271,
     "ui/src/components/HealthAlertsView.tsx::HealthAlertsView": 286,
     "ui/src/components/ProvidersView.tsx::ProvidersView": 583,
-    "ui/src/components/ProxiesView.tsx::ProxiesView": 2358,
-    "ui/src/components/ProxiesView.tsx::ProxyInspectorDrawer": 528,
+    "ui/src/components/ProxiesView.tsx::ProxiesView": 544,
     "ui/src/components/ProxyBulkEditor.tsx::ProxyBulkEditor": 164,
     "ui/src/components/SettingsView.tsx::SettingsView": 201,
     "ui/src/components/SlotsView.tsx::SlotsView": 442,

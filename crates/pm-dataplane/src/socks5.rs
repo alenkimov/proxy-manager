@@ -26,7 +26,9 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
         return;
     }
     if !methods.contains(&0x02) {
-        ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        ctx.metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         let _ = client.write_all(&[0x05, 0xFF]).await;
         return;
     }
@@ -65,7 +67,9 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
             snap.resolve(&username, &password, "_auth_probe"),
             RouteResolution::AuthFailed
         ) {
-            ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+            ctx.metrics
+                .auth_failures_total
+                .fetch_add(1, Ordering::Relaxed);
             let _ = client.write_all(&[0x01, 0x01]).await;
             return;
         }
@@ -142,7 +146,9 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
                 collision_warning,
             } => (slot_id, candidates, collision_warning),
             RouteResolution::AuthFailed => {
-                ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+                ctx.metrics
+                    .auth_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = send_socks5_reply(&mut client, 0x02).await;
                 return;
             }
@@ -188,34 +194,25 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
 
     // Optional non-blocking read-only SNI peek when an IP-only client connects to :443 (non-Telegram).
     let mut initial_peeked: Option<Vec<u8>> = None;
-    if is_raw_ipv4 && target_port == 443 {
-        if let Ok(ip) = target_host.parse::<Ipv4Addr>() {
-            if !is_telegram_dc_ip(ip) {
-                if let Some((peeked, sni)) = peek_tls_sni(&mut client).await {
-                    if let Some(host) = sni {
-                        domain_key = classify_target(&target_host, Some(&host));
-                    }
-                    initial_peeked = Some(peeked);
-                }
-            }
+    if is_raw_ipv4
+        && target_port == 443
+        && let Ok(ip) = target_host.parse::<Ipv4Addr>()
+        && !is_telegram_dc_ip(ip)
+        && let Some((peeked, sni)) = peek_tls_sni(&mut client).await
+    {
+        if let Some(host) = sni {
+            domain_key = classify_target(&target_host, Some(&host));
         }
+        initial_peeked = Some(peeked);
     }
 
-    if let Some(ref bytes) = initial_peeked {
-        if upstream.write_all(bytes).await.is_err() {
-            return;
-        }
+    if let Some(ref bytes) = initial_peeked
+        && upstream.write_all(bytes).await.is_err()
+    {
+        return;
     }
 
-    relay_tunnel(
-        client,
-        upstream,
-        ctx,
-        slot_id,
-        chosen_proxy.id,
-        domain_key,
-    )
-    .await;
+    relay_tunnel(client, upstream, ctx, slot_id, chosen_proxy.id, domain_key).await;
 }
 
 async fn peek_tls_sni(client: &mut TcpStream) -> Option<(Vec<u8>, Option<String>)> {
