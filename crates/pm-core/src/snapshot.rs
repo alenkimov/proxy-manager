@@ -2,11 +2,11 @@ use crate::allocator::{AllocationQuery, rank_candidate_proxies};
 use crate::crypto::{decode_hash_hex, hash_token_bytes, verify_token_constant_time};
 use crate::db::Store;
 use crate::models::{
-    DomainHealthState, FailoverMode, ProjectView, ProxyCredentials, ProxyProtocol, ProxyStatus,
-    normalize_domain_key,
+    DomainHealthState, DomainHealthView, FailoverMode, ProjectView, ProxyCredentials,
+    ProxyProtocol, ProxyStatus, normalize_domain_key,
 };
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use subtle::ConstantTimeEq;
@@ -23,6 +23,7 @@ pub struct CompiledProxy {
     pub status: ProxyStatus,
     pub tags: HashSet<String>,
     pub banned_domains: HashSet<String>,
+    pub recovering_domains: HashSet<String>,
 }
 
 /// Lock-free compiled slot stored inside `ArcSwap<RoutingSnapshot>`.
@@ -243,6 +244,30 @@ fn read_pool_token_hash() -> Option<[u8; 32]> {
         .map(|s| hash_token_bytes(&s))
 }
 
+fn partition_domain_health(
+    health_all: Vec<DomainHealthView>,
+    now: DateTime<Utc>,
+) -> (
+    HashMap<String, HashSet<String>>,
+    HashMap<String, HashSet<String>>,
+) {
+    let mut banned: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut recovering: HashMap<String, HashSet<String>> = HashMap::new();
+    for h in health_all {
+        if h.state == DomainHealthState::Banned
+            && h.banned_until.map(|u| u > now).unwrap_or(true)
+        {
+            banned.entry(h.proxy_id).or_default().insert(h.domain_key);
+        } else if crate::health::is_l4_recoverable_health(&h) {
+            recovering
+                .entry(h.proxy_id)
+                .or_default()
+                .insert(h.domain_key);
+        }
+    }
+    (banned, recovering)
+}
+
 impl Store {
     pub async fn compile_routing_snapshot(&self, version: u64) -> Result<RoutingSnapshot> {
         let now = Utc::now();
@@ -253,17 +278,8 @@ impl Store {
         let token_hashes = self.load_slot_token_hashes().await?;
         let projects_list = self.list_projects().await?;
 
-        let mut banned_by_proxy: HashMap<String, HashSet<String>> = HashMap::new();
-        for h in health_all {
-            if h.state == DomainHealthState::Banned
-                && h.banned_until.map(|u| u > now).unwrap_or(true)
-            {
-                banned_by_proxy
-                    .entry(h.proxy_id)
-                    .or_default()
-                    .insert(h.domain_key);
-            }
-        }
+        let (mut banned_by_proxy, mut recovering_by_proxy) =
+            partition_domain_health(health_all, now);
 
         let mut proxies = HashMap::with_capacity(raw_proxies.len());
         let mut tag_pools: HashMap<String, Vec<String>> = HashMap::new();
@@ -288,6 +304,7 @@ impl Store {
                 raw.id.clone(),
                 CompiledProxy {
                     banned_domains: banned_by_proxy.remove(&raw.id).unwrap_or_default(),
+                    recovering_domains: recovering_by_proxy.remove(&raw.id).unwrap_or_default(),
                     id: raw.id,
                     label: raw.label,
                     protocol: raw.protocol,
@@ -420,6 +437,7 @@ mod tests {
             status: ProxyStatus::Active,
             tags: HashSet::from([tag.to_string()]),
             banned_domains: HashSet::new(),
+            recovering_domains: HashSet::new(),
         }
     }
 

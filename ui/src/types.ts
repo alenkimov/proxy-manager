@@ -119,6 +119,8 @@ export interface ProxyView {
   last_rotated_at: string | null;
   max_slots: number;
   active_slots_count: number;
+  account_slots_count?: number;
+  aux_slots_count?: number;
   expires_at: string | null;
   provider_id: string | null;
   provider_meta: ProxyProviderMeta | null;

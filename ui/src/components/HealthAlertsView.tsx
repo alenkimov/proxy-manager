@@ -272,7 +272,7 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                       </td>
                       <td className="mono muted">{health.last_error_code ?? '—'}</td>
                       <td style={{ textAlign: 'right' }}>
-                        {health.state === 'banned' && (
+                        {health.state !== 'healthy' && (
                           <button
                             type="button"
                             className="btn btn-xs"
@@ -282,7 +282,7 @@ export function HealthAlertsView({ alerts, proxies, activity, onRefresh, onToast
                               onRefresh();
                             }}
                           >
-                            <Unlock size={11} /> {t('health.unbanBtn')}
+                            <Unlock size={11} /> {health.state === 'banned' ? t('health.unbanBtn') : t('common.reset')}
                           </button>
                         )}
                       </td>

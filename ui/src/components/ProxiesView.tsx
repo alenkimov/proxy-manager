@@ -47,6 +47,13 @@ import type {
   SwapPreviewItem,
 } from '../types';
 import { parseBulkLinesLive } from '../utils/proxyParser';
+import {
+  buildProxySlotMap,
+  formatProxySlotTooltip,
+  formatSlotCardSubtitle,
+  formatSlotOccupancyLabel,
+  getProxySlotOccupancy,
+} from '../utils/slotOccupancy';
 import { CountryFlag } from './CountryFlag';
 import { ModalDialog } from './ModalDialog';
 import { ProxyBulkEditor } from './ProxyBulkEditor';
@@ -379,18 +386,7 @@ export function ProxiesView({
     }
   };
 
-  // Precompute slot map by proxy_id for slot hover tooltips
-  const slotsByProxy = useMemo(() => {
-    const map = new Map<string, SlotView[]>();
-    for (const s of slots) {
-      if (s.primary_proxy_id) {
-        const arr = map.get(s.primary_proxy_id) ?? [];
-        arr.push(s);
-        map.set(s.primary_proxy_id, arr);
-      }
-    }
-    return map;
-  }, [slots]);
+  const slotsByProxy = useMemo(() => buildProxySlotMap(slots), [slots]);
 
   // Filter + Sort
   const filteredAndSorted = useMemo(() => {
@@ -459,9 +455,10 @@ export function ProxiesView({
           return (fa - fb) * mul;
         }
         case 'slots': {
-          const sa = a.active_slots_count / Math.max(1, a.max_slots);
-          const sb = b.active_slots_count / Math.max(1, b.max_slots);
-          return (sa - sb) * mul;
+          const oa = getProxySlotOccupancy(a);
+          const ob = getProxySlotOccupancy(b);
+          const diff = oa.account / Math.max(1, a.max_slots) - ob.account / Math.max(1, b.max_slots);
+          return (diff !== 0 ? diff : oa.aux - ob.aux) * mul;
         }
         case 'expires': {
           const ea = a.expires_at ? new Date(a.expires_at).getTime() : Number.MAX_SAFE_INTEGER;
@@ -537,14 +534,10 @@ export function ProxiesView({
     [proxies, inspectedId]
   );
 
-  const inspectedSlots = useMemo(() => {
-    if (!inspectedProxy) return [];
-    return slots.filter(
-      (s) =>
-        s.primary_proxy_id === inspectedProxy.id ||
-        s.domain_overrides.some((o) => o.proxy_id === inspectedProxy.id)
-    );
-  }, [inspectedProxy, slots]);
+  const inspectedSlots = useMemo(
+    () => (inspectedProxy ? slotsByProxy.get(inspectedProxy.id) ?? [] : []),
+    [inspectedProxy, slotsByProxy]
+  );
 
   const flatRowIndexMap = useMemo(() => {
     const m = new Map<string, number>();
@@ -1453,7 +1446,7 @@ export function ProxiesView({
                               p.label.trim().length > 0 && p.label.trim() !== `${p.host}:${p.port}`;
                             const exitDiffers = Boolean(exitIp && exitIp !== p.host);
                             const bound = slotsByProxy.get(p.id) ?? [];
-                            const slotRatio = Math.min(1, p.active_slots_count / Math.max(1, p.max_slots));
+                            const slotOcc = getProxySlotOccupancy(p);
                             const ipTypeShort = formatIpTypeShort(p.intel?.ip_type);
                             const purityIsUnverified =
                               !feedsLoaded &&
@@ -1741,31 +1734,31 @@ export function ProxiesView({
                                 {columns.slots && (
                                   <td
                                     className="mono"
-                                    title={
-                                      bound.length > 0
-                                        ? bound.map((s) => `${s.project_slug}: ${s.label}`).join('\n')
-                                        : t('common.free')
-                                    }
+                                    title={formatProxySlotTooltip(p.id, bound, t('common.free'))}
                                   >
                                     <div className="slot-cell">
-                                      <span
-                                        className={
-                                          p.active_slots_count >= p.max_slots ? 'pill pill-amber' : 'sec'
-                                        }
-                                      >
-                                        {p.active_slots_count}/{p.max_slots}
-                                      </span>
+                                      <div className="row-flex" style={{ gap: 4 }}>
+                                        <span
+                                          className={slotOcc.isAtLimit ? 'pill pill-amber' : 'sec'}
+                                        >
+                                          {slotOcc.account}/{p.max_slots}
+                                        </span>
+                                        {slotOcc.aux > 0 && (
+                                          <span className="muted" style={{ fontSize: 11 }}>
+                                            +{slotOcc.aux}
+                                          </span>
+                                        )}
+                                      </div>
                                       <span className="slot-bar">
                                         <span
                                           className="slot-bar-fill"
                                           style={{
-                                            width: `${Math.round(slotRatio * 100)}%`,
-                                            background:
-                                              slotRatio >= 1
-                                                ? 'var(--amber)'
-                                                : slotRatio > 0
-                                                ? 'var(--blue)'
-                                                : 'transparent',
+                                            width: `${Math.round(slotOcc.ratio * 100)}%`,
+                                            background: slotOcc.isAtLimit
+                                              ? 'var(--amber)'
+                                              : slotOcc.ratio > 0
+                                              ? 'var(--blue)'
+                                              : 'transparent',
                                           }}
                                         />
                                       </span>
@@ -2996,9 +2989,7 @@ function ProxyInspectorDrawer({
         <div className="insp-section">
           <div className="insp-title">
             <span>{t('inspector.secSlots')}</span>
-            <span className="mono">
-              {boundSlots.length}/{proxy.max_slots}
-            </span>
+            <span className="mono">{formatSlotOccupancyLabel(proxy)}</span>
           </div>
           {boundSlots.length === 0 ? (
             <div className="muted" style={{ fontSize: 12 }}>
@@ -3023,7 +3014,7 @@ function ProxyInspectorDrawer({
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 12.5, fontWeight: 500 }}>{s.label}</div>
                     <div className="mono muted" style={{ fontSize: 11 }}>
-                      {s.project_slug} · {s.external_identity_id}
+                      {formatSlotCardSubtitle(proxy.id, s)}
                     </div>
                   </div>
                   <button

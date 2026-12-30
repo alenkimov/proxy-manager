@@ -2,7 +2,7 @@ use crate::crypto::{SecretVault, generate_slot_token, hash_token_hex};
 use crate::models::{
     AlertSeverity, AlertView, DomainHealthState, DomainHealthView, EventLogEntry, FailoverMode,
     IsolationMode, ProjectView, ProviderView, ProxyCredentials, ProxyIntelView, ProxyKind,
-    ProxyProtocol, ProxyProviderMeta, ProxyStatus, ProxyView, RevealedProxySecret,
+    ProxyProtocol, ProxyProviderMeta, ProxySlotCounts, ProxyStatus, ProxyView, RevealedProxySecret,
     SlotDomainOverrideView, SlotView, make_slot_id, normalize_domain_key,
 };
 use crate::parser::{ParsedProxyLine, compute_endpoint_fingerprint, format_proxy_url};
@@ -350,6 +350,7 @@ impl Store {
             let provider_id: Option<String> = row.get("provider_id");
             let meta_raw: String = row.get("provider_meta_json");
             let provider_meta = parse_provider_meta(&meta_raw, provider_id.is_some());
+            let sc = slot_counts.get(&id).copied().unwrap_or_default();
             out.push(ProxyView {
                 label: row.get("label"),
                 kind: ProxyKind::from_db(row.get::<String, _>("kind").as_str()),
@@ -361,7 +362,7 @@ impl Store {
                 rotation_cooldown_sec: row.get("rotation_cooldown_sec"),
                 last_rotated_at: parse_opt_dt(row.get("last_rotated_at")),
                 max_slots: row.get("max_slots"),
-                active_slots_count: *slot_counts.get(&id).unwrap_or(&0),
+                active_slots_count: sc.total, account_slots_count: sc.account, aux_slots_count: sc.aux,
                 expires_at: parse_opt_dt(row.get("expires_at")),
                 provider_id,
                 provider_meta,
@@ -1390,21 +1391,24 @@ impl Store {
         Ok(map)
     }
 
-    async fn load_proxy_slot_counts(&self) -> Result<HashMap<String, i64>> {
+    async fn load_proxy_slot_counts(&self) -> Result<HashMap<String, ProxySlotCounts>> {
         let rows = sqlx::query(
-            r#"SELECT proxy_id, COUNT(DISTINCT slot_id) AS cnt FROM (
-                SELECT primary_proxy_id AS proxy_id, id AS slot_id FROM slots WHERE primary_proxy_id IS NOT NULL
-                UNION
-                SELECT proxy_id, slot_id FROM slot_domain_overrides
-            ) GROUP BY proxy_id"#,
+            r#"SELECT proxy_id, COUNT(DISTINCT slot_id) AS total_cnt,
+                      COUNT(DISTINCT CASE WHEN is_account = 1 THEN slot_id END) AS account_cnt
+               FROM (
+                   SELECT primary_proxy_id AS proxy_id, id AS slot_id,
+                          CASE WHEN isolation_mode != 'shared_readonly' THEN 1 ELSE 0 END AS is_account
+                   FROM slots WHERE primary_proxy_id IS NOT NULL
+                   UNION ALL
+                   SELECT proxy_id, slot_id, 0 AS is_account FROM slot_domain_overrides
+               ) GROUP BY proxy_id"#,
         )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for r in rows {
-            map.insert(r.get("proxy_id"), r.get("cnt"));
-        }
-        Ok(map)
+        .fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|r| {
+            let total: i64 = r.get("total_cnt");
+            let account: i64 = r.get("account_cnt");
+            (r.get("proxy_id"), ProxySlotCounts { total, account, aux: (total - account).max(0) })
+        }).collect())
     }
 
     async fn load_all_slot_overrides(&self) -> Result<HashMap<String, Vec<SlotDomainOverrideView>>> {
@@ -1884,7 +1888,7 @@ impl Store {
                     .execute(&self.pool)
                     .await?;
                 expired += 1;
-                if *slot_counts.get(&pid).unwrap_or(&0) > 0 {
+                if slot_counts.get(&pid).map(|c| c.total).unwrap_or(0) > 0 {
                     let proxy_addr = format!("{host}:{port}");
                     self.create_alert_i18n(
                         "expired",

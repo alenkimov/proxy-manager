@@ -814,5 +814,22 @@ mod tests {
             .unwrap();
         assert_eq!(scanner.primary_proxy_id, shared.primary_proxy_id);
         assert_ne!(scanner.primary_proxy_id, excl.primary_proxy_id);
+
+        // Verify ProxyView splits account quota (1) from auxiliary shared_readonly + override bindings.
+        let shared_pid = shared.primary_proxy_id.clone().unwrap();
+        store
+            .upsert_slot_domain_override(&excl.id, "api.one.example", &shared_pid, "manual", None)
+            .await
+            .unwrap();
+        // Same-proxy override on an existing account slot must not double-count.
+        store
+            .upsert_slot_domain_override(&shared.id, "api.one.example", &shared_pid, "manual", None)
+            .await
+            .unwrap();
+        let proxies = store.list_proxies().await.unwrap();
+        let shared_view = proxies.iter().find(|p| p.id == shared_pid).unwrap();
+        assert_eq!(shared_view.account_slots_count, 1);
+        assert_eq!(shared_view.aux_slots_count, 2);
+        assert_eq!(shared_view.active_slots_count, 3);
     }
 }

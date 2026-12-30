@@ -292,6 +292,15 @@ pub struct ProviderView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Per-proxy slot occupancy breakdown: primary account slots consume `max_slots`,
+/// while `shared_readonly` and domain-override bindings are auxiliary (`aux`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProxySlotCounts {
+    pub total: i64,
+    pub account: i64,
+    pub aux: i64,
+}
+
 /// Public API / UI representation of a proxy — NEVER includes raw password or rotation URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyView {
@@ -307,6 +316,10 @@ pub struct ProxyView {
     pub last_rotated_at: Option<DateTime<Utc>>,
     pub max_slots: i64,
     pub active_slots_count: i64,
+    #[serde(default)]
+    pub account_slots_count: i64,
+    #[serde(default)]
+    pub aux_slots_count: i64,
     pub expires_at: Option<DateTime<Utc>>,
     pub provider_id: Option<String>,
     pub provider_meta: Option<ProxyProviderMeta>,

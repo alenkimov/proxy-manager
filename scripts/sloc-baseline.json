@@ -6,7 +6,7 @@
   },
   "files_over_max": {
     "crates/pm-core/src/db.rs": 1767,
-    "ui/src/components/ProxiesView.tsx": 3204
+    "ui/src/components/ProxiesView.tsx": 3196
   },
   "functions_over_max": {
     "crates/pm-core/src/allocator.rs::rank_candidate_proxies": 236,
@@ -20,8 +20,8 @@
     "ui/src/components/CountryFlag.tsx::renderFlag": 271,
     "ui/src/components/HealthAlertsView.tsx::HealthAlertsView": 286,
     "ui/src/components/ProvidersView.tsx::ProvidersView": 583,
-    "ui/src/components/ProxiesView.tsx::ProxiesView": 2371,
-    "ui/src/components/ProxiesView.tsx::ProxyInspectorDrawer": 530,
+    "ui/src/components/ProxiesView.tsx::ProxiesView": 2358,
+    "ui/src/components/ProxiesView.tsx::ProxyInspectorDrawer": 528,
     "ui/src/components/ProxyBulkEditor.tsx::ProxyBulkEditor": 164,
     "ui/src/components/SettingsView.tsx::SettingsView": 201,
     "ui/src/components/SlotsView.tsx::SlotsView": 442,

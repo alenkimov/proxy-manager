@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "check:ui": "node ../scripts/check-ui-standards.mjs",
-    "test": "node --test tests/i18n.test.ts tests/version.test.ts",
+    "test": "node --test tests/i18n.test.ts tests/version.test.ts tests/slotOccupancy.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

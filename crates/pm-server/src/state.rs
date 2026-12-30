@@ -291,6 +291,19 @@ impl AppState {
 
     async fn handle_dp_event(&self, ev: DataPlaneEvent) {
         match ev {
+            DataPlaneEvent::UpstreamSuccess {
+                proxy_id,
+                domain_key,
+            } => {
+                match self.store.record_l4_success(&proxy_id, &domain_key).await {
+                    Ok(true) => {
+                        let _ = self.reload_snapshot().await;
+                        self.notify_change("proxies");
+                    }
+                    Ok(false) => {}
+                    Err(e) => warn!(error = %e, "failed to record L4 recovery"),
+                }
+            }
             DataPlaneEvent::UpstreamFailure {
                 proxy_id,
                 domain_key,

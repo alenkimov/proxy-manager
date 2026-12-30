@@ -35,6 +35,7 @@ pub async fn run_tier0_probe(raw: &RawProxyRecord) -> Tier0ProbeResult {
         status: raw.status,
         tags: HashSet::new(),
         banned_domains: HashSet::new(),
+        recovering_domains: HashSet::new(),
     };
 
     let t0 = Instant::now();

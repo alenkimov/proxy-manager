@@ -117,6 +117,18 @@ pub async fn dial_with_preflight_failover(
         .await
         {
             Ok(Ok(stream)) => {
+                if !proxy.recovering_domains.is_empty()
+                    && proxy.recovering_domains.contains(domain_key)
+                {
+                    emit_dp_event(
+                        events_tx,
+                        metrics,
+                        DataPlaneEvent::UpstreamSuccess {
+                            proxy_id: proxy.id.clone(),
+                            domain_key: domain_key.to_string(),
+                        },
+                    );
+                }
                 if idx > 0 {
                     metrics
                         .preflight_failovers_total
@@ -560,6 +572,7 @@ mod tests {
             status: ProxyStatus::Active,
             tags: HashSet::new(),
             banned_domains: HashSet::new(),
+            recovering_domains: HashSet::new(),
         };
 
         let err = match dial_single_upstream(&proxy, "example.com", 443).await {
@@ -598,6 +611,7 @@ mod tests {
             status: ProxyStatus::Active,
             tags: HashSet::new(),
             banned_domains: HashSet::new(),
+            recovering_domains: HashSet::new(),
         };
 
         let err = handshake_http_connect(&mut client, &proxy, "example.com", 443)

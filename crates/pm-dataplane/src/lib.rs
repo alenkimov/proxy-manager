@@ -42,6 +42,10 @@ pub struct DataPlaneMetrics {
 
 #[derive(Debug, Clone)]
 pub enum DataPlaneEvent {
+    UpstreamSuccess {
+        proxy_id: String,
+        domain_key: String,
+    },
     UpstreamFailure {
         proxy_id: String,
         domain_key: String,
@@ -480,6 +484,7 @@ mod tests {
             status: ProxyStatus::Active,
             tags: HashSet::new(),
             banned_domains: HashSet::new(),
+            recovering_domains: HashSet::new(),
         };
 
         // 1. Pre-flight failover test: primary returns 402, backup (good_proxy_a) succeeds transparently!

@@ -1,8 +1,8 @@
 use crate::allocator::{AllocationQuery, rank_candidate_proxies};
 use crate::db::Store;
 use crate::models::{
-    AlertSeverity, DomainHealthState, FailoverMode, ProjectView, ProxyStatus, TelemetryEventInput,
-    normalize_domain_key,
+    AlertSeverity, DomainHealthState, DomainHealthView, FailoverMode, ProjectView, ProxyStatus,
+    TelemetryEventInput, normalize_domain_key,
 };
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -15,6 +15,41 @@ const DEFAULT_BAN_TTL_MINS: i64 = 15;
 const RATE_LIMIT_BAN_TTL_MINS: i64 = 10;
 pub const PREFLIGHT_OVERRIDE_TTL_MINS: i64 = 5;
 pub const RECOVERY_SUCCESS_THRESHOLD: i64 = 3;
+pub const STALE_DOMAIN_RECOVERY_MINS: i64 = 60;
+
+fn is_l7_error_code(code: Option<&str>) -> bool {
+    let Some(c) = code else {
+        return false;
+    };
+    let lower = c.to_ascii_lowercase();
+    lower.starts_with("http_403")
+        || lower.starts_with("http_429")
+        || lower.starts_with("http_402")
+        || lower.contains("403")
+        || lower.contains("429")
+}
+
+/// True when a `degraded` or `half_open` domain can safely recover via successful L4 tunnel dials
+/// rather than waiting exclusively for L7 HTTP 200 telemetry.
+pub fn is_l4_recoverable_health(h: &DomainHealthView) -> bool {
+    match h.state {
+        DomainHealthState::Degraded => !is_l7_error_code(h.last_error_code.as_deref()),
+        DomainHealthState::HalfOpen => {
+            !is_l7_error_code(h.last_error_code.as_deref())
+                && (h.l4_errors_1h > 0 || (h.l7_403_1h == 0 && h.l7_429_1h == 0))
+        }
+        DomainHealthState::Healthy | DomainHealthState::Banned => false,
+    }
+}
+
+fn auto_override_ttl_mins(reason: &str) -> Option<i64> {
+    match reason {
+        "preflight_failover" => Some(PREFLIGHT_OVERRIDE_TTL_MINS),
+        "http_403" => Some(DEFAULT_BAN_TTL_MINS),
+        "http_429" => Some(RATE_LIMIT_BAN_TTL_MINS),
+        _ => None,
+    }
+}
 
 pub fn default_preflight_override_expires_at() -> DateTime<Utc> {
     Utc::now() + Duration::minutes(PREFLIGHT_OVERRIDE_TTL_MINS)
@@ -582,6 +617,47 @@ impl Store {
         Ok(())
     }
 
+    /// Records a successful L4 upstream dial for a domain currently in an L4-recoverable
+    /// `degraded` or `half_open` state. Returns `true` when the domain state changed.
+    pub async fn record_l4_success(&self, proxy_id: &str, domain_key: &str) -> Result<bool> {
+        let domain = normalize_domain_key(domain_key);
+        let Some(prev) = self.get_domain_health(proxy_id, &domain).await? else {
+            return Ok(false);
+        };
+        if !is_l4_recoverable_health(&prev) {
+            return Ok(false);
+        }
+
+        let key = (proxy_id.to_string(), domain.clone());
+        let tr = transition_domain_health(
+            Utc::now(),
+            &key,
+            prev.state,
+            prev.banned_until,
+            prev.fail_streak,
+            200,
+            &self.recovery_streaks,
+        );
+        self.upsert_domain_health(
+            proxy_id,
+            &domain,
+            tr.new_state,
+            tr.banned_until,
+            tr.new_streak,
+            None,
+            0,
+            0,
+            0,
+            0,
+            None,
+        )
+        .await?;
+        if tr.new_state == DomainHealthState::Healthy {
+            let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
+        }
+        Ok(tr.new_state != prev.state)
+    }
+
     /// When a proxy gets banned on `domain_key`, automatically creates a `slot_domain_override`
     /// (for `per_domain` slots) or swaps the whole slot (for `whole_slot` slots),
     /// preserving stickiness on all unaffected domains!
@@ -674,7 +750,8 @@ impl Store {
         let now = Utc::now();
         let mut changed = false;
 
-        // 1. Transition expired domain bans to half_open.
+        // 1. Transition expired domain bans to half_open and heal stale degraded/half_open rows.
+        let stale_cutoff = now - Duration::minutes(STALE_DOMAIN_RECOVERY_MINS);
         let health_rows = self.list_all_domain_health_flat().await?;
         for h in health_rows {
             if h.state == DomainHealthState::Banned {
@@ -702,13 +779,43 @@ impl Store {
                         changed = true;
                     }
                 }
+            } else if matches!(
+                h.state,
+                DomainHealthState::Degraded | DomainHealthState::HalfOpen
+            ) && h.updated_at <= stale_cutoff
+            {
+                self.recovery_streaks
+                    .reset(&(h.proxy_id.clone(), h.domain_key.clone()));
+                self.upsert_domain_health(
+                    &h.proxy_id,
+                    &h.domain_key,
+                    DomainHealthState::Healthy,
+                    None,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                )
+                .await?;
+                let _ = self
+                    .resolve_proxy_domain_alerts(&h.proxy_id, &h.domain_key)
+                    .await;
+                changed = true;
             }
         }
 
-        // 2. Prune expired auto-created slot domain overrides so traffic returns to primary.
+        // 2. Prune expired auto-created slot domain overrides (including legacy null-TTL auto overrides).
         for slot in self.list_slots().await? {
             for ov in slot.domain_overrides {
-                if ov.expires_at.map(|exp| exp <= now).unwrap_or(false) {
+                let expired_explicit = ov.expires_at.map(|exp| exp <= now).unwrap_or(false);
+                let expired_legacy_auto = ov.expires_at.is_none()
+                    && auto_override_ttl_mins(&ov.reason)
+                        .map(|mins| ov.created_at + Duration::minutes(mins) <= now)
+                        .unwrap_or(false);
+                if expired_explicit || expired_legacy_auto {
                     self.clear_slot_domain_override(&slot.id, &ov.domain_key)
                         .await?;
                     changed = true;
@@ -986,5 +1093,209 @@ mod tests {
         assert!(store.run_housekeeping().await.unwrap());
         let slot_after = store.get_slot(&slot.id).await.unwrap().unwrap();
         assert!(slot_after.domain_overrides.is_empty());
+    }
+
+    #[tokio::test]
+    async fn l4_success_heals_degraded_and_half_open_without_bypassing_l7_bans() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([11u8; 32]))
+            .await
+            .unwrap();
+        let parsed = parse_bulk_proxies(
+            "http://10.3.3.1:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticDc,
+            &[],
+        );
+        store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+        let pid = store.list_proxies().await.unwrap()[0].id.clone();
+
+        // 1. Single L4 timeout -> Degraded -> included in snapshot recovering_domains -> healed by 1 L4 success.
+        store
+            .record_l4_failure(&pid, "telegram-mtproto", "connect_timeout", false)
+            .await
+            .unwrap();
+        let snap = store.compile_routing_snapshot(1).await.unwrap();
+        assert!(snap.proxies[&pid].recovering_domains.contains("telegram-mtproto"));
+
+        assert!(store.record_l4_success(&pid, "telegram-mtproto").await.unwrap());
+        let h_ok = store
+            .get_domain_health(&pid, "telegram-mtproto")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h_ok.state, DomainHealthState::Healthy);
+        assert_eq!(h_ok.l7_200_1h, 0);
+
+        // 2. L4 ban -> HalfOpen requires RECOVERY_SUCCESS_THRESHOLD consecutive L4 successes.
+        store
+            .upsert_domain_health(
+                &pid,
+                "musicbrainz.org",
+                DomainHealthState::HalfOpen,
+                None,
+                0,
+                None,
+                3,
+                0,
+                0,
+                0,
+                Some("ban_ttl_expired"),
+            )
+            .await
+            .unwrap();
+        assert!(!store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
+        assert!(!store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
+        assert!(store.record_l4_success(&pid, "musicbrainz.org").await.unwrap());
+        let h_ho = store
+            .get_domain_health(&pid, "musicbrainz.org")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h_ho.state, DomainHealthState::Healthy);
+
+        // 3. L7 403 Degraded MUST NOT be healed by an L4 TCP connect success.
+        store
+            .upsert_domain_health(
+                &pid,
+                "portal-market.com",
+                DomainHealthState::Degraded,
+                None,
+                1,
+                None,
+                0,
+                1,
+                0,
+                0,
+                Some("http_403"),
+            )
+            .await
+            .unwrap();
+        let snap2 = store.compile_routing_snapshot(2).await.unwrap();
+        assert!(!snap2.proxies[&pid].recovering_domains.contains("portal-market.com"));
+        assert!(!store.record_l4_success(&pid, "portal-market.com").await.unwrap());
+        let h_l7 = store
+            .get_domain_health(&pid, "portal-market.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h_l7.state, DomainHealthState::Degraded);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_heals_stale_domains_and_prunes_legacy_auto_overrides() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([12u8; 32]))
+            .await
+            .unwrap();
+        let parsed = parse_bulk_proxies(
+            "http://10.4.4.1:8080\nhttp://10.4.4.2:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticDc,
+            &[],
+        );
+        store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+        store
+            .create_project(CreateProjectInput {
+                slug: "hk".into(),
+                name: "Housekeeping".into(),
+                declared_domains: vec!["stale.example".into()],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 2,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+        let slot = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "hk".into(),
+                external_identity_id: "w:1".into(),
+                label: "W1".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedByDomain,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        let pid = slot.primary_proxy_id.clone().unwrap();
+        let backup_id = store
+            .list_proxies()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id != pid)
+            .unwrap()
+            .id;
+
+        store
+            .record_l4_failure(&pid, "stale-degraded.example", "connect_timeout", false)
+            .await
+            .unwrap();
+        store
+            .record_l4_failure(&pid, "fresh-degraded.example", "connect_timeout", false)
+            .await
+            .unwrap();
+        store
+            .upsert_domain_health(
+                &pid,
+                "stale-halfopen.example",
+                DomainHealthState::HalfOpen,
+                None,
+                0,
+                None,
+                0,
+                1,
+                0,
+                0,
+                Some("ban_ttl_expired"),
+            )
+            .await
+            .unwrap();
+
+        let old_ts = (Utc::now() - Duration::minutes(STALE_DOMAIN_RECOVERY_MINS + 5)).to_rfc3339();
+        sqlx::query(
+            "UPDATE proxy_domain_health SET updated_at = ? WHERE domain_key IN ('stale-degraded.example', 'stale-halfopen.example')",
+        )
+        .bind(&old_ts)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        // Legacy null-TTL preflight_failover override (stale) vs manual null-TTL override (must stay).
+        store
+            .upsert_slot_domain_override(&slot.id, "auto.example", &backup_id, "preflight_failover", None)
+            .await
+            .unwrap();
+        store
+            .upsert_slot_domain_override(&slot.id, "manual.example", &backup_id, "manual", None)
+            .await
+            .unwrap();
+        let old_ov_ts = (Utc::now() - Duration::minutes(PREFLIGHT_OVERRIDE_TTL_MINS + 5)).to_rfc3339();
+        sqlx::query("UPDATE slot_domain_overrides SET created_at = ?")
+            .bind(&old_ov_ts)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        assert!(store.run_housekeeping().await.unwrap());
+
+        assert_eq!(
+            store.get_domain_health(&pid, "stale-degraded.example").await.unwrap().unwrap().state,
+            DomainHealthState::Healthy
+        );
+        assert_eq!(
+            store.get_domain_health(&pid, "stale-halfopen.example").await.unwrap().unwrap().state,
+            DomainHealthState::Healthy
+        );
+        assert_eq!(
+            store.get_domain_health(&pid, "fresh-degraded.example").await.unwrap().unwrap().state,
+            DomainHealthState::Degraded
+        );
+
+        let slot_after = store.get_slot(&slot.id).await.unwrap().unwrap();
+        assert_eq!(slot_after.domain_overrides.len(), 1);
+        assert_eq!(slot_after.domain_overrides[0].domain_key, "manual.example");
     }
 }
