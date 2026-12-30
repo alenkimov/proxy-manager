@@ -21,6 +21,7 @@ use pm_core::models::{
     ProxyKind, ProxyProtocol, TelemetryEventInput, normalize_domain_key,
 };
 use pm_core::parser::parse_bulk_proxies;
+use pm_dataplane::SwapPolicy;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -561,7 +562,7 @@ async fn delete_proxy(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let cancelled = state.registry.cancel_for_proxy(&id);
+    let cancelled = state.registry.apply_for_proxy(&id, SwapPolicy::ForceCancel);
     let found = state.store.delete_proxy(&id).await?;
     if !found {
         return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.proxy_not_found", "proxy not found", None));
@@ -631,6 +632,8 @@ async fn rotate_proxy(
 struct SwapAllReq {
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    force: bool,
 }
 
 async fn swap_all_on_proxy(
@@ -645,7 +648,12 @@ async fn swap_all_on_proxy(
     let mut cancelled = 0usize;
     if !req.dry_run {
         let _ = state.reload_snapshot().await;
-        cancelled = state.registry.cancel_for_proxy(&id);
+        let policy = if req.force {
+            SwapPolicy::ForceCancel
+        } else {
+            SwapPolicy::DrainNewOnly
+        };
+        cancelled = state.registry.apply_for_proxy(&id, policy);
         state.notify_change("slots");
         state.notify_change("proxies");
     }
@@ -678,7 +686,9 @@ async fn ban_proxy_domain(
         .await?;
     let _ = state.reload_snapshot().await;
     // Cancel ONLY tunnels on `(proxy, domain)` — keep all other domains alive!
-    let cancelled = state.registry.cancel_for_proxy_domain(&id, &domain_key);
+    let cancelled = state
+        .registry
+        .apply_for_proxy_domain(&id, &domain_key, SwapPolicy::ForceCancel);
     state.notify_change("proxies");
     state.notify_change("slots");
     Ok(Json(serde_json::json!({ "ok": true, "cancelled_tunnels": cancelled })))
@@ -747,7 +757,7 @@ async fn delete_slot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let cancelled = state.registry.cancel_for_slot(&id, None);
+    let cancelled = state.registry.apply_for_slot(&id, None, SwapPolicy::ForceCancel);
     let found = state.store.delete_slot(&id).await?;
     if !found {
         return Err(ApiError::coded(StatusCode::NOT_FOUND, "err.slot_not_found", "slot not found", None));
@@ -763,7 +773,7 @@ struct SwapSlotReq {
     target_proxy_id: Option<String>,
     #[serde(default = "default_manual_swap")]
     reason: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     cancel_active_tunnels: bool,
 }
 fn default_manual_swap() -> String {
@@ -783,13 +793,14 @@ async fn swap_slot(
         .swap_slot(&id, req.target_proxy_id.as_deref(), &req.reason)
         .await?;
     let _ = state.reload_snapshot().await;
-    let cancelled = if req.cancel_active_tunnels {
-        state
-            .registry
-            .cancel_for_slot(&id, old_proxy_id.as_deref())
+    let policy = if req.cancel_active_tunnels {
+        SwapPolicy::ForceCancel
     } else {
-        0
+        SwapPolicy::DrainNewOnly
     };
+    let cancelled = state
+        .registry
+        .apply_for_slot(&id, old_proxy_id.as_deref(), policy);
     state.notify_change("slots");
     state.notify_change("proxies");
     Ok(Json(serde_json::json!({

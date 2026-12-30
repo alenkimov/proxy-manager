@@ -61,9 +61,12 @@ try {
 
     $secretPatterns = @(
         'BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY',
+        '(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{20,}',
         'ghp_[A-Za-z0-9]{30,}',
         'AIza[0-9A-Za-z\-_]{35}',
-        'STORE_PASSWORD\s*=\s*\S+'
+        'STORE_PASSWORD\s*=\s*\S+',
+        '(?i:[A-Za-z]:\\Users\\[^\\\s"'']+)',
+        '(?<![A-Za-z0-9_])/Users/[^/\s"'']+'
     )
     $secretRegex = ($secretPatterns -join '|')
     foreach ($f in $tracked) {

@@ -119,7 +119,7 @@ Automatic rules applied in a single SQLite transaction:
 - **`429` (×5 streak)**: pauses `(proxy, domain)` for **10 min** and fails over that domain.
 
 ### 3. Stateless Dynamic Tag Pools
-When sticky per-account affinity is not needed, connect directly with username `pool.<tag>.<project>` on Data Plane `:1080` to round-robin across all healthy, non-banned proxies carrying `<tag>`.
+When sticky per-account affinity is not needed, connect directly with username `pool.<tag>.<project>` on Data Plane `:1080` to round-robin across all healthy, non-banned proxies carrying `<tag>`. Pass `PM_POOL_TOKEN` (if configured) or a valid slot token for `<project>` as the password (empty or mismatched passwords are rejected).
 
 ---
 

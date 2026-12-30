@@ -289,6 +289,115 @@ impl AppState {
         Ok((cached, report))
     }
 
+    async fn handle_dp_event(&self, ev: DataPlaneEvent) {
+        match ev {
+            DataPlaneEvent::UpstreamFailure {
+                proxy_id,
+                domain_key,
+                error_code,
+                is_payment_required,
+            } => {
+                if let Err(e) = self
+                    .store
+                    .record_l4_failure(&proxy_id, &domain_key, &error_code, is_payment_required)
+                    .await
+                {
+                    warn!(error = %e, "failed to persist L4 failure");
+                } else {
+                    let _ = self.reload_snapshot().await;
+                    self.notify_change("proxies");
+                }
+            }
+            DataPlaneEvent::PreflightFailover {
+                slot_id,
+                domain_key,
+                selected_proxy_id,
+                attempt_index,
+            } => {
+                info!(
+                    slot_id = ?slot_id,
+                    domain = %domain_key,
+                    proxy_id = %selected_proxy_id,
+                    attempt = attempt_index,
+                    "Data Plane executed transparent pre-flight failover"
+                );
+                if let Some(ref sid) = slot_id {
+                    let expires_at = Some(pm_core::health::default_preflight_override_expires_at());
+                    let _ = self
+                        .store
+                        .upsert_slot_domain_override(
+                            sid,
+                            &domain_key,
+                            &selected_proxy_id,
+                            "preflight_failover",
+                            expires_at,
+                        )
+                        .await;
+                    let _ = self.reload_snapshot().await;
+                }
+            }
+            DataPlaneEvent::DomainCollision {
+                slot_id,
+                proxy_id,
+                domain_key,
+            } => {
+                let msg = format!(
+                    "Runtime domain collision detected: slot {:?} accessed exclusive domain '{}' on shared proxy {}",
+                    slot_id, domain_key, proxy_id
+                );
+                let params = serde_json::json!({
+                    "slot_id": slot_id.clone().unwrap_or_default(),
+                    "domain": domain_key,
+                    "proxy": proxy_id,
+                });
+                if let Ok((_, true)) = self
+                    .store
+                    .create_alert_dedup_i18n(
+                        "domain_collision",
+                        AlertSeverity::Warning,
+                        Some(&proxy_id),
+                        slot_id.as_deref(),
+                        Some(&domain_key),
+                        &msg,
+                        Some("alert.domain_collision"),
+                        Some(&params),
+                        24,
+                    )
+                    .await
+                {
+                    let _ = self.sse_tx.send(SseMessage::AlertCreated {
+                        kind: "domain_collision".to_string(),
+                        message: msg,
+                        message_code: Some("alert.domain_collision".to_string()),
+                        message_params: Some(params),
+                    });
+                }
+            }
+            DataPlaneEvent::TrafficClosed {
+                proxy_id,
+                bytes_in,
+                bytes_out,
+            } => {
+                let _ = self
+                    .store
+                    .add_proxy_traffic(&proxy_id, bytes_in, bytes_out)
+                    .await;
+            }
+            DataPlaneEvent::TunnelError {
+                proxy_id,
+                domain_key,
+                error_code,
+            } => {
+                tracing::debug!(
+                    proxy_id = %proxy_id,
+                    domain = %domain_key,
+                    error_code = %error_code,
+                    "Data Plane reported mid-tunnel I/O error"
+                );
+            }
+        }
+    }
+
     pub fn spawn_background_tasks(
         &self,
         mut dp_rx: mpsc::Receiver<DataPlaneEvent>,
@@ -309,99 +418,7 @@ impl AppState {
         let state_ev = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = dp_rx.recv().await {
-                match ev {
-                    DataPlaneEvent::UpstreamFailure {
-                        proxy_id,
-                        domain_key,
-                        error_code,
-                        is_payment_required,
-                    } => {
-                        if let Err(e) = state_ev
-                            .store
-                            .record_l4_failure(&proxy_id, &domain_key, &error_code, is_payment_required)
-                            .await
-                        {
-                            warn!(error = %e, "failed to persist L4 failure");
-                        } else {
-                            let _ = state_ev.reload_snapshot().await;
-                            state_ev.notify_change("proxies");
-                        }
-                    }
-                    DataPlaneEvent::PreflightFailover {
-                        slot_id,
-                        domain_key,
-                        selected_proxy_id,
-                        attempt_index,
-                    } => {
-                        info!(
-                            slot_id = ?slot_id,
-                            domain = %domain_key,
-                            proxy_id = %selected_proxy_id,
-                            attempt = attempt_index,
-                            "Data Plane executed transparent pre-flight failover"
-                        );
-                        if let Some(ref sid) = slot_id {
-                            let _ = state_ev
-                                .store
-                                .upsert_slot_domain_override(
-                                    sid,
-                                    &domain_key,
-                                    &selected_proxy_id,
-                                    "preflight_failover",
-                                    None,
-                                )
-                                .await;
-                            let _ = state_ev.reload_snapshot().await;
-                        }
-                    }
-                    DataPlaneEvent::DomainCollision {
-                        slot_id,
-                        proxy_id,
-                        domain_key,
-                    } => {
-                        let msg = format!(
-                            "Runtime domain collision detected: slot {:?} accessed exclusive domain '{}' on shared proxy {}",
-                            slot_id, domain_key, proxy_id
-                        );
-                        let params = serde_json::json!({
-                            "slot_id": slot_id.clone().unwrap_or_default(),
-                            "domain": domain_key,
-                            "proxy": proxy_id,
-                        });
-                        if let Ok((_, true)) = state_ev
-                            .store
-                            .create_alert_dedup_i18n(
-                                "domain_collision",
-                                AlertSeverity::Warning,
-                                Some(&proxy_id),
-                                slot_id.as_deref(),
-                                Some(&domain_key),
-                                &msg,
-                                Some("alert.domain_collision"),
-                                Some(&params),
-                                24,
-                            )
-                            .await
-                        {
-                            let _ = state_ev.sse_tx.send(SseMessage::AlertCreated {
-                                kind: "domain_collision".to_string(),
-                                message: msg,
-                                message_code: Some("alert.domain_collision".to_string()),
-                                message_params: Some(params),
-                            });
-                        }
-                    }
-                    DataPlaneEvent::TrafficClosed {
-                        proxy_id,
-                        bytes_in,
-                        bytes_out,
-                    } => {
-                        let _ = state_ev
-                            .store
-                            .add_proxy_traffic(&proxy_id, bytes_in, bytes_out)
-                            .await;
-                    }
-                }
+                state_ev.handle_dp_event(ev).await;
             }
         });
 

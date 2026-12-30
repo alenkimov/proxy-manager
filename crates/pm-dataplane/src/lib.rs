@@ -6,9 +6,11 @@ pub mod upstream;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pm_core::snapshot::RoutingSnapshot;
+use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -16,6 +18,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const RELAY_BUF_SIZE: usize = 16 * 1024;
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwapPolicy {
+    #[default]
+    DrainNewOnly,
+    ForceCancel,
+}
 
 #[derive(Debug, Default)]
 pub struct DataPlaneMetrics {
@@ -25,6 +36,8 @@ pub struct DataPlaneMetrics {
     pub bytes_out_total: AtomicU64,
     pub preflight_failovers_total: AtomicU64,
     pub auth_failures_total: AtomicU64,
+    pub tunnel_errors_total: AtomicU64,
+    pub dropped_events_total: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +64,32 @@ pub enum DataPlaneEvent {
         bytes_in: u64,
         bytes_out: u64,
     },
+    TunnelError {
+        proxy_id: String,
+        domain_key: String,
+        error_code: String,
+    },
+}
+
+pub(crate) fn configure_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(3);
+    if let Err(err) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        debug!(error = %err, "failed to configure TCP keepalive");
+    }
+}
+
+pub(crate) fn emit_dp_event(
+    tx: &mpsc::Sender<DataPlaneEvent>,
+    metrics: &DataPlaneMetrics,
+    ev: DataPlaneEvent,
+) {
+    if tx.try_send(ev).is_err() {
+        metrics.dropped_events_total.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 struct TunnelEntry {
@@ -102,8 +141,15 @@ impl ActiveTunnelRegistry {
             .count()
     }
 
-    /// Cancels all active tunnels for a specific slot (optionally matching an old proxy ID) during hot-swap.
-    pub fn cancel_for_slot(&self, slot_id: &str, only_proxy_id: Option<&str>) -> usize {
+    pub fn apply_for_slot(
+        &self,
+        slot_id: &str,
+        only_proxy_id: Option<&str>,
+        policy: SwapPolicy,
+    ) -> usize {
+        if policy == SwapPolicy::DrainNewOnly {
+            return 0;
+        }
         let mut count = 0usize;
         for entry in self.entries.iter() {
             let v = entry.value();
@@ -117,8 +163,14 @@ impl ActiveTunnelRegistry {
         count
     }
 
-    /// Cancels all active tunnels currently going through `proxy_id`.
-    pub fn cancel_for_proxy(&self, proxy_id: &str) -> usize {
+    pub fn cancel_for_slot(&self, slot_id: &str, only_proxy_id: Option<&str>) -> usize {
+        self.apply_for_slot(slot_id, only_proxy_id, SwapPolicy::ForceCancel)
+    }
+
+    pub fn apply_for_proxy(&self, proxy_id: &str, policy: SwapPolicy) -> usize {
+        if policy == SwapPolicy::DrainNewOnly {
+            return 0;
+        }
         let mut count = 0usize;
         for entry in self.entries.iter() {
             if entry.value().proxy_id == proxy_id {
@@ -129,9 +181,19 @@ impl ActiveTunnelRegistry {
         count
     }
 
-    /// Cancels only tunnels on `(proxy_id, domain_key)` when a proxy is banned on a single domain,
-    /// leaving all other domains untouched!
-    pub fn cancel_for_proxy_domain(&self, proxy_id: &str, domain_key: &str) -> usize {
+    pub fn cancel_for_proxy(&self, proxy_id: &str) -> usize {
+        self.apply_for_proxy(proxy_id, SwapPolicy::ForceCancel)
+    }
+
+    pub fn apply_for_proxy_domain(
+        &self,
+        proxy_id: &str,
+        domain_key: &str,
+        policy: SwapPolicy,
+    ) -> usize {
+        if policy == SwapPolicy::DrainNewOnly {
+            return 0;
+        }
         let mut count = 0usize;
         for entry in self.entries.iter() {
             let v = entry.value();
@@ -141,6 +203,10 @@ impl ActiveTunnelRegistry {
             }
         }
         count
+    }
+
+    pub fn cancel_for_proxy_domain(&self, proxy_id: &str, domain_key: &str) -> usize {
+        self.apply_for_proxy_domain(proxy_id, domain_key, SwapPolicy::ForceCancel)
     }
 
     pub fn cancel_all(&self) {
@@ -160,7 +226,7 @@ pub struct DataPlaneContext {
 
 pub async fn relay_tunnel(
     mut client: TcpStream,
-    mut upstream: TcpStream,
+    mut upstream: upstream::UpstreamStream,
     ctx: DataPlaneContext,
     slot_id: Option<String>,
     proxy_id: String,
@@ -168,7 +234,7 @@ pub async fn relay_tunnel(
 ) {
     let (tunnel_id, cancel) = ctx
         .registry
-        .register(slot_id, proxy_id.clone(), domain_key);
+        .register(slot_id, proxy_id.clone(), domain_key.clone());
     ctx.metrics.active_tunnels.fetch_add(1, Ordering::Relaxed);
     ctx.metrics.tunnels_total.fetch_add(1, Ordering::Relaxed);
 
@@ -183,20 +249,50 @@ pub async fn relay_tunnel(
     ctx.registry.unregister(tunnel_id);
     ctx.metrics.active_tunnels.fetch_sub(1, Ordering::Relaxed);
 
-    if let Some(Ok((out_bytes, in_bytes))) = result {
-        ctx.metrics
-            .bytes_out_total
-            .fetch_add(out_bytes, Ordering::Relaxed);
-        ctx.metrics
-            .bytes_in_total
-            .fetch_add(in_bytes, Ordering::Relaxed);
-        if out_bytes > 0 || in_bytes > 0 {
-            let _ = ctx.events_tx.try_send(DataPlaneEvent::TrafficClosed {
-                proxy_id,
-                bytes_in: in_bytes,
-                bytes_out: out_bytes,
-            });
+    match result {
+        Some(Ok((out_bytes, in_bytes))) => {
+            ctx.metrics
+                .bytes_out_total
+                .fetch_add(out_bytes, Ordering::Relaxed);
+            ctx.metrics
+                .bytes_in_total
+                .fetch_add(in_bytes, Ordering::Relaxed);
+            if out_bytes > 0 || in_bytes > 0 {
+                emit_dp_event(
+                    &ctx.events_tx,
+                    &ctx.metrics,
+                    DataPlaneEvent::TrafficClosed {
+                        proxy_id,
+                        bytes_in: in_bytes,
+                        bytes_out: out_bytes,
+                    },
+                );
+            }
         }
+        Some(Err(err)) => {
+            let error_code = format!("{:?}", err.kind());
+            ctx.metrics
+                .tunnel_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                tunnel_id,
+                proxy_id = %proxy_id,
+                domain = %domain_key,
+                error_code = %error_code,
+                error = %err,
+                "tunnel relay ended with I/O error"
+            );
+            emit_dp_event(
+                &ctx.events_tx,
+                &ctx.metrics,
+                DataPlaneEvent::TunnelError {
+                    proxy_id,
+                    domain_key,
+                    error_code,
+                },
+            );
+        }
+        None => {}
     }
 }
 
@@ -220,6 +316,7 @@ pub async fn run_listener(
                 match accept {
                     Ok((stream, _peer)) => {
                         let _ = stream.set_nodelay(true);
+                        configure_tcp_keepalive(&stream);
                         let conn_ctx = ctx.clone();
                         tokio::spawn(async move {
                             dispatch_connection(stream, conn_ctx).await;
@@ -505,5 +602,79 @@ mod tests {
 
         shutdown.cancel();
         let _ = dp_task.await;
+    }
+
+    #[test]
+    fn swap_policy_drain_new_only_keeps_active_tunnels_alive() {
+        let registry = ActiveTunnelRegistry::default();
+        let (_id, cancel) =
+            registry.register(Some("s1".into()), "p1".into(), "example.com".into());
+
+        assert_eq!(
+            registry.apply_for_slot("s1", Some("p1"), SwapPolicy::DrainNewOnly),
+            0
+        );
+        assert_eq!(registry.apply_for_proxy("p1", SwapPolicy::DrainNewOnly), 0);
+        assert_eq!(
+            registry.apply_for_proxy_domain("p1", "example.com", SwapPolicy::DrainNewOnly),
+            0
+        );
+        assert!(!cancel.is_cancelled());
+
+        assert_eq!(
+            registry.apply_for_slot("s1", Some("p1"), SwapPolicy::ForceCancel),
+            1
+        );
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn relay_tunnel_reports_io_error_instead_of_swallowing() {
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let (client_in, upstream_in, mut peer_client, peer_upstream) = tokio::join!(
+            async { TcpStream::connect(client_addr).await.unwrap() },
+            async { TcpStream::connect(upstream_addr).await.unwrap() },
+            async { client_listener.accept().await.unwrap().0 },
+            async { upstream_listener.accept().await.unwrap().0 },
+        );
+
+        let _ = SockRef::from(&peer_upstream).set_linger(Some(Duration::ZERO));
+        drop(peer_upstream);
+        let _ = peer_client.write_all(b"hello").await;
+
+        let metrics = Arc::new(DataPlaneMetrics::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = DataPlaneContext {
+            snapshot: Arc::new(ArcSwap::from_pointee(RoutingSnapshot::default())),
+            metrics: metrics.clone(),
+            registry: Arc::new(ActiveTunnelRegistry::default()),
+            events_tx: tx,
+        };
+
+        relay_tunnel(
+            client_in,
+            upstream::UpstreamStream::Tcp(upstream_in),
+            ctx,
+            Some("s1".into()),
+            "p1".into(),
+            "api.example.com".into(),
+        )
+        .await;
+
+        assert_eq!(metrics.tunnel_errors_total.load(Ordering::Relaxed), 1);
+        let ev = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev,
+            DataPlaneEvent::TunnelError {
+                proxy_id,
+                domain_key,
+                ..
+            } if proxy_id == "p1" && domain_key == "api.example.com"
+        ));
+        drop(peer_client);
     }
 }

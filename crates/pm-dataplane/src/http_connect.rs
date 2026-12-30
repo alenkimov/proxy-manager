@@ -1,6 +1,6 @@
 use crate::classify::classify_target;
 use crate::upstream::dial_with_preflight_failover;
-use crate::{DataPlaneContext, DataPlaneEvent, relay_tunnel};
+use crate::{DataPlaneContext, DataPlaneEvent, emit_dp_event, relay_tunnel};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use pm_core::snapshot::RouteResolution;
 use std::sync::atomic::Ordering;
@@ -46,27 +46,7 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
         return;
     };
 
-    // Parse Proxy-Authorization: Basic <base64(user:pass)>
-    let mut auth_creds: Option<(String, String)> = None;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("proxy-authorization") {
-                let val = val.trim();
-                if let Some(b64) = val
-                    .strip_prefix("Basic ")
-                    .or_else(|| val.strip_prefix("basic "))
-                {
-                    if let Ok(decoded) = B64.decode(b64.trim()) {
-                        if let Ok(decoded_str) = String::from_utf8(decoded) {
-                            if let Some((u, p)) = decoded_str.split_once(':') {
-                                auth_creds = Some((u.to_string(), p.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let auth_creds = parse_proxy_auth_header(lines);
 
     let Some((username, password)) = auth_creds else {
         ctx.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
@@ -124,11 +104,15 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
         };
 
     if collision_warning {
-        let _ = ctx.events_tx.try_send(DataPlaneEvent::DomainCollision {
-            slot_id: slot_id.clone(),
-            proxy_id: candidates.first().map(|c| c.id.clone()).unwrap_or_default(),
-            domain_key: domain_key.clone(),
-        });
+        emit_dp_event(
+            &ctx.events_tx,
+            &ctx.metrics,
+            DataPlaneEvent::DomainCollision {
+                slot_id: slot_id.clone(),
+                proxy_id: candidates.first().map(|c| c.id.clone()).unwrap_or_default(),
+                domain_key: domain_key.clone(),
+            },
+        );
     }
 
     let (mut upstream, chosen_proxy) = match dial_with_preflight_failover(
@@ -179,6 +163,31 @@ pub async fn handle_http_client(mut client: TcpStream, ctx: DataPlaneContext) {
         domain_key,
     )
     .await;
+}
+
+fn parse_proxy_auth_header<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(String, String)> {
+    let mut auth_creds: Option<(String, String)> = None;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("proxy-authorization") {
+            continue;
+        }
+        let val = val.trim();
+        let Some(b64) = val.strip_prefix("Basic ").or_else(|| val.strip_prefix("basic ")) else {
+            continue;
+        };
+        if let Some((u, p)) = B64
+            .decode(b64.trim())
+            .ok()
+            .and_then(|d| String::from_utf8(d).ok())
+            .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+        {
+            auth_creds = Some((u, p));
+        }
+    }
+    auth_creds
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

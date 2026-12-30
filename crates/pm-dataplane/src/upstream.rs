@@ -1,15 +1,83 @@
-use crate::{DataPlaneEvent, DataPlaneMetrics};
+use crate::{DataPlaneEvent, DataPlaneMetrics, configure_tcp_keepalive, emit_dp_event};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use pm_core::models::ProxyProtocol;
 use pm_core::snapshot::CompiledProxy;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CONNECT_HEADER_BYTES: usize = 8192;
+
+pub enum UpstreamStream {
+    Tcp(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn upstream_tls_config() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // Use rustls crate-feature provider (ring) so HTTPS upstreams work without global init.
+            let cfg = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone()
+}
 
 #[derive(Debug)]
 pub struct UpstreamError {
@@ -34,7 +102,7 @@ pub async fn dial_with_preflight_failover(
     slot_id: Option<&str>,
     metrics: &DataPlaneMetrics,
     events_tx: &mpsc::Sender<DataPlaneEvent>,
-) -> Result<(TcpStream, CompiledProxy), UpstreamError> {
+) -> Result<(UpstreamStream, CompiledProxy), UpstreamError> {
     let mut last_err = UpstreamError {
         code: "no_candidates".to_string(),
         is_payment_required: false,
@@ -53,22 +121,30 @@ pub async fn dial_with_preflight_failover(
                     metrics
                         .preflight_failovers_total
                         .fetch_add(1, Ordering::Relaxed);
-                    let _ = events_tx.try_send(DataPlaneEvent::PreflightFailover {
-                        slot_id: slot_id.map(str::to_string),
-                        domain_key: domain_key.to_string(),
-                        selected_proxy_id: proxy.id.clone(),
-                        attempt_index: idx,
-                    });
+                    emit_dp_event(
+                        events_tx,
+                        metrics,
+                        DataPlaneEvent::PreflightFailover {
+                            slot_id: slot_id.map(str::to_string),
+                            domain_key: domain_key.to_string(),
+                            selected_proxy_id: proxy.id.clone(),
+                            attempt_index: idx,
+                        },
+                    );
                 }
                 return Ok((stream, proxy.clone()));
             }
             Ok(Err(err)) => {
-                let _ = events_tx.try_send(DataPlaneEvent::UpstreamFailure {
-                    proxy_id: proxy.id.clone(),
-                    domain_key: domain_key.to_string(),
-                    error_code: err.code.clone(),
-                    is_payment_required: err.is_payment_required,
-                });
+                emit_dp_event(
+                    events_tx,
+                    metrics,
+                    DataPlaneEvent::UpstreamFailure {
+                        proxy_id: proxy.id.clone(),
+                        domain_key: domain_key.to_string(),
+                        error_code: err.code.clone(),
+                        is_payment_required: err.is_payment_required,
+                    },
+                );
                 last_err = err;
             }
             Err(_) => {
@@ -77,12 +153,16 @@ pub async fn dial_with_preflight_failover(
                     is_payment_required: false,
                     message: format!("upstream {}:{} timed out", proxy.host, proxy.port),
                 };
-                let _ = events_tx.try_send(DataPlaneEvent::UpstreamFailure {
-                    proxy_id: proxy.id.clone(),
-                    domain_key: domain_key.to_string(),
-                    error_code: err.code.clone(),
-                    is_payment_required: false,
-                });
+                emit_dp_event(
+                    events_tx,
+                    metrics,
+                    DataPlaneEvent::UpstreamFailure {
+                        proxy_id: proxy.id.clone(),
+                        domain_key: domain_key.to_string(),
+                        error_code: err.code.clone(),
+                        is_payment_required: false,
+                    },
+                );
                 last_err = err;
             }
         }
@@ -95,30 +175,50 @@ pub async fn dial_single_upstream(
     proxy: &CompiledProxy,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, UpstreamError> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+) -> Result<UpstreamStream, UpstreamError> {
+    let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| UpstreamError {
             code: "tcp_connect_failed".to_string(),
             is_payment_required: false,
             message: e.to_string(),
         })?;
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+    configure_tcp_keepalive(&tcp);
 
     match proxy.protocol {
-        ProxyProtocol::Http | ProxyProtocol::Https => {
-            handshake_http_connect(&mut stream, proxy, target_host, target_port).await?;
+        ProxyProtocol::Http => {
+            handshake_http_connect(&mut tcp, proxy, target_host, target_port).await?;
+            Ok(UpstreamStream::Tcp(tcp))
+        }
+        ProxyProtocol::Https => {
+            // Complete TLS before sending HTTP CONNECT so Proxy-Authorization never traverses cleartext TCP.
+            let server_name = ServerName::try_from(proxy.host.clone()).map_err(|e| UpstreamError {
+                code: "tls_invalid_server_name".to_string(),
+                is_payment_required: false,
+                message: e.to_string(),
+            })?;
+            let connector = TlsConnector::from(upstream_tls_config());
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| UpstreamError {
+                    code: "tls_handshake_failed".to_string(),
+                    is_payment_required: false,
+                    message: e.to_string(),
+                })?;
+            handshake_http_connect(&mut tls, proxy, target_host, target_port).await?;
+            Ok(UpstreamStream::Tls(Box::new(tls)))
         }
         ProxyProtocol::Socks5 => {
-            handshake_socks5(&mut stream, proxy, target_host, target_port).await?;
+            handshake_socks5(&mut tcp, proxy, target_host, target_port).await?;
+            Ok(UpstreamStream::Tcp(tcp))
         }
     }
-
-    Ok(stream)
 }
 
-async fn handshake_http_connect(
-    stream: &mut TcpStream,
+async fn handshake_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     proxy: &CompiledProxy,
     target_host: &str,
     target_port: u16,
@@ -150,7 +250,7 @@ async fn handshake_http_connect(
 
     let mut resp = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
-    while resp.len() < 8192 {
+    while resp.len() < MAX_CONNECT_HEADER_BYTES {
         let n = stream.read(&mut byte).await.map_err(|e| UpstreamError {
             code: "http_read_failed".to_string(),
             is_payment_required: false,
@@ -167,6 +267,13 @@ async fn handshake_http_connect(
         if resp.ends_with(b"\r\n\r\n") {
             break;
         }
+    }
+    if !resp.ends_with(b"\r\n\r\n") {
+        return Err(UpstreamError {
+            code: "http_header_too_large".to_string(),
+            is_payment_required: false,
+            message: "upstream CONNECT response headers exceeded 8192 bytes".to_string(),
+        });
     }
 
     let header_str = String::from_utf8_lossy(&resp);
@@ -415,4 +522,88 @@ async fn handshake_socks5(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_core::models::{ProxyCredentials, ProxyStatus};
+    use std::collections::HashSet;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn https_upstream_negotiates_tls_before_sending_auth_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let received = buf[..n].to_vec();
+            let _ = sock.shutdown().await;
+            received
+        });
+
+        let proxy = CompiledProxy {
+            id: "p_https".into(),
+            label: "https-test".into(),
+            protocol: ProxyProtocol::Https,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            credentials: Some(ProxyCredentials {
+                username: "alice".into(),
+                password: "super_secret_password".into(),
+            }),
+            status: ProxyStatus::Active,
+            tags: HashSet::new(),
+            banned_domains: HashSet::new(),
+        };
+
+        let err = match dial_single_upstream(&proxy, "example.com", 443).await {
+            Ok(_) => panic!("plain TCP peer must fail TLS handshake"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "tls_handshake_failed");
+
+        let received = server_task.await.unwrap();
+        assert!(received.len() >= 3);
+        assert_eq!(received[0], 0x16, "expected TLS handshake record");
+        assert_eq!(received[1], 0x03, "expected TLS major version 0x03");
+        let text = String::from_utf8_lossy(&received);
+        assert!(!text.contains("CONNECT"));
+        assert!(!text.contains("Proxy-Authorization"));
+        assert!(!text.contains("super_secret_password"));
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_oversized_response_headers() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await.unwrap();
+            let oversized = vec![b'A'; MAX_CONNECT_HEADER_BYTES + 128];
+            let _ = server.write_all(&oversized).await;
+        });
+
+        let proxy = CompiledProxy {
+            id: "p_http".into(),
+            label: "http-test".into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            credentials: None,
+            status: ProxyStatus::Active,
+            tags: HashSet::new(),
+            banned_domains: HashSet::new(),
+        };
+
+        let err = handshake_http_connect(&mut client, &proxy, "example.com", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "http_header_too_large");
+        let _ = server_task.await;
+    }
 }

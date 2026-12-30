@@ -22,6 +22,7 @@ pub struct Store {
     pub pool: SqlitePool,
     pub vault: SecretVault,
     pub proxy_listen_display: String,
+    pub(crate) recovery_streaks: crate::health::RecoveryTracker,
 }
 
 #[derive(Debug, Clone)]
@@ -153,13 +154,7 @@ impl Store {
 
         run_migrations(&pool).await?;
 
-        let store = Self {
-            pool,
-            vault,
-            proxy_listen_display,
-        };
-        store.ensure_default_project().await?;
-        Ok(store)
+        Self::from_pool(pool, vault, proxy_listen_display).await
     }
 
     pub async fn connect_in_memory(vault: SecretVault) -> Result<Self> {
@@ -170,11 +165,11 @@ impl Store {
             .connect_with(opts)
             .await?;
         run_migrations(&pool).await?;
-        let store = Self {
-            pool,
-            vault,
-            proxy_listen_display: "127.0.0.1:1080".to_string(),
-        };
+        Self::from_pool(pool, vault, "127.0.0.1:1080".to_string()).await
+    }
+
+    async fn from_pool(pool: SqlitePool, vault: SecretVault, proxy_listen_display: String) -> Result<Self> {
+        let store = Self { pool, vault, proxy_listen_display, recovery_streaks: Default::default() };
         store.ensure_default_project().await?;
         Ok(store)
     }

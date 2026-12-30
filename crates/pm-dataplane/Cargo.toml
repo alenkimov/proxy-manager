@@ -11,6 +11,10 @@ base64.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 pm-core = { path = "../pm-core" }
+rustls.workspace = true
+socket2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true

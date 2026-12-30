@@ -2342,9 +2342,13 @@ dependencies = [
  "bytes",
  "dashmap",
  "pm-core",
+ "rustls",
+ "socket2",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

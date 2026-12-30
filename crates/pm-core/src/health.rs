@@ -5,12 +5,146 @@ use crate::models::{
     normalize_domain_key,
 };
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 const EWMA_ALPHA: f64 = 0.25;
 const BAN_STREAK_THRESHOLD: i64 = 3;
 const DEFAULT_BAN_TTL_MINS: i64 = 15;
+const RATE_LIMIT_BAN_TTL_MINS: i64 = 10;
+pub const PREFLIGHT_OVERRIDE_TTL_MINS: i64 = 5;
+pub const RECOVERY_SUCCESS_THRESHOLD: i64 = 3;
+
+pub fn default_preflight_override_expires_at() -> DateTime<Utc> {
+    Utc::now() + Duration::minutes(PREFLIGHT_OVERRIDE_TTL_MINS)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RecoveryTracker(Arc<Mutex<HashMap<(String, String), i64>>>);
+
+impl RecoveryTracker {
+    fn record_success(&self, key: &(String, String)) -> i64 {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key.clone()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    fn reset(&self, key: &(String, String)) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(key);
+    }
+}
+
+struct DomainTransition {
+    delta_403: i64,
+    delta_429: i64,
+    delta_200: i64,
+    new_streak: i64,
+    new_state: DomainHealthState,
+    banned_until: Option<DateTime<Utc>>,
+    is_payment_required: bool,
+}
+
+impl DomainTransition {
+    fn ok(new_state: DomainHealthState, new_streak: i64, banned_until: Option<DateTime<Utc>>) -> Self {
+        Self {
+            delta_403: 0,
+            delta_429: 0,
+            delta_200: 1,
+            new_streak,
+            new_state,
+            banned_until,
+            is_payment_required: false,
+        }
+    }
+
+    fn err(delta_403: i64, delta_429: i64, new_streak: i64, new_state: DomainHealthState, banned_until: Option<DateTime<Utc>>) -> Self {
+        Self {
+            delta_403,
+            delta_429,
+            delta_200: 0,
+            new_streak,
+            new_state,
+            banned_until,
+            is_payment_required: false,
+        }
+    }
+}
+
+fn advance_half_open(key: &(String, String), tracker: &RecoveryTracker) -> DomainTransition {
+    let ok_streak = tracker.record_success(key);
+    let next = if ok_streak >= RECOVERY_SUCCESS_THRESHOLD {
+        tracker.reset(key);
+        DomainHealthState::Healthy
+    } else {
+        DomainHealthState::HalfOpen
+    };
+    DomainTransition::ok(next, 0, None)
+}
+
+fn transition_domain_health(
+    now: DateTime<Utc>,
+    key: &(String, String),
+    prev_state: DomainHealthState,
+    prev_banned_until: Option<DateTime<Utc>>,
+    prev_streak: i64,
+    status_code: u16,
+    tracker: &RecoveryTracker,
+) -> DomainTransition {
+    match status_code {
+        200..=399 => match prev_state {
+            DomainHealthState::Healthy => {
+                tracker.reset(key);
+                DomainTransition::ok(DomainHealthState::Healthy, 0, None)
+            }
+            DomainHealthState::Degraded => {
+                let s = (prev_streak - 1).max(0);
+                let next = if s == 0 {
+                    tracker.reset(key);
+                    DomainHealthState::Healthy
+                } else {
+                    DomainHealthState::Degraded
+                };
+                DomainTransition::ok(next, s, None)
+            }
+            DomainHealthState::HalfOpen => advance_half_open(key, tracker),
+            DomainHealthState::Banned => {
+                if prev_banned_until.map(|u| u > now).unwrap_or(true) {
+                    DomainTransition::ok(DomainHealthState::Banned, prev_streak, prev_banned_until)
+                } else {
+                    advance_half_open(key, tracker)
+                }
+            }
+        },
+        402 => {
+            tracker.reset(key);
+            let mut tr = DomainTransition::err(0, 0, prev_streak + 1, DomainHealthState::Banned, None);
+            tr.is_payment_required = true;
+            tr
+        }
+        403 => {
+            tracker.reset(key);
+            let s = prev_streak + 1;
+            if prev_state == DomainHealthState::HalfOpen || s >= BAN_STREAK_THRESHOLD {
+                DomainTransition::err(1, 0, s, DomainHealthState::Banned, Some(now + Duration::minutes(DEFAULT_BAN_TTL_MINS)))
+            } else {
+                DomainTransition::err(1, 0, s, DomainHealthState::Degraded, None)
+            }
+        }
+        429 => {
+            tracker.reset(key);
+            let s = prev_streak + 1;
+            if prev_state == DomainHealthState::HalfOpen || s >= BAN_STREAK_THRESHOLD + 2 {
+                DomainTransition::err(0, 1, s, DomainHealthState::Banned, Some(now + Duration::minutes(RATE_LIMIT_BAN_TTL_MINS)))
+            } else {
+                DomainTransition::err(0, 1, s, DomainHealthState::Degraded, None)
+            }
+        }
+        _ => DomainTransition::err(0, 0, prev_streak, prev_state, prev_banned_until),
+    }
+}
 
 impl Store {
     /// Manually bans or unbans a proxy on a specific domain (leaving all other domains unaffected!).
@@ -93,9 +227,11 @@ impl Store {
                 reason,
             )
             .await?;
-            self.reconcile_slots_after_domain_ban(proxy_id, &domain, reason)
+            self.reconcile_slots_after_domain_ban(proxy_id, &domain, reason, until)
                 .await?;
         } else {
+            self.recovery_streaks
+                .reset(&(proxy_id.to_string(), domain.clone()));
             self.upsert_domain_health(
                 proxy_id,
                 &domain,
@@ -160,10 +296,12 @@ impl Store {
 
         let mut dirty: HashMap<(String, String), AggregatedDomainUpdate> = HashMap::new();
         let mut payment_required_hits: Vec<(String, String, String)> = Vec::new();
-        let mut newly_banned: Vec<(String, String, String, i64, String)> = Vec::new();
+        let mut newly_banned: Vec<(String, String, String, i64, String, Option<DateTime<Utc>>)> =
+            Vec::new();
         let mut recovered_domains: Vec<(String, String)> = Vec::new();
         let mut seen_payment_proxies: HashSet<String> = HashSet::new();
         let mut processed = 0usize;
+        let now_dt = Utc::now();
 
         for ev in events {
             let Some(status_code) = ev.status_code else {
@@ -202,88 +340,63 @@ impl Store {
                 (old, None) => old,
             };
 
-            let (d403, d429, d200, new_streak, new_state, banned_until) = match status_code {
-                200..=399 => (0, 0, 1, 0, DomainHealthState::Healthy, None),
-                402 => {
-                    if seen_payment_proxies.insert(proxy_id.clone()) {
-                        payment_required_hits.push((
-                            proxy_id.clone(),
-                            ev.slot_id.clone(),
-                            domain.clone(),
-                        ));
-                    }
-                    (0, 0, 0, prev_streak + 1, DomainHealthState::Banned, None)
-                }
-                403 => {
-                    let s = prev_streak + 1;
-                    if s >= BAN_STREAK_THRESHOLD {
-                        (
-                            1,
-                            0,
-                            0,
-                            s,
-                            DomainHealthState::Banned,
-                            Some(Utc::now() + Duration::minutes(DEFAULT_BAN_TTL_MINS)),
-                        )
-                    } else {
-                        (1, 0, 0, s, DomainHealthState::Degraded, None)
-                    }
-                }
-                429 => {
-                    let s = prev_streak + 1;
-                    if s >= BAN_STREAK_THRESHOLD + 2 {
-                        (
-                            0,
-                            1,
-                            0,
-                            s,
-                            DomainHealthState::Banned,
-                            Some(Utc::now() + Duration::minutes(10)),
-                        )
-                    } else {
-                        (0, 1, 0, s, DomainHealthState::Degraded, None)
-                    }
-                }
-                _ => (0, 0, 0, prev_streak, prev_state, prev_banned_until),
-            };
-
+            let tr = transition_domain_health(
+                now_dt,
+                &key,
+                prev_state,
+                prev_banned_until,
+                prev_streak,
+                status_code,
+                &self.recovery_streaks,
+            );
+            if tr.is_payment_required && seen_payment_proxies.insert(proxy_id.clone()) {
+                payment_required_hits.push((
+                    proxy_id.clone(),
+                    ev.slot_id.clone(),
+                    domain.clone(),
+                ));
+            }
             let code_str = ev
                 .error_code
                 .clone()
                 .unwrap_or_else(|| format!("http_{}", status_code));
 
-            if new_state == DomainHealthState::Banned && prev_state != DomainHealthState::Banned {
+            if tr.new_state == DomainHealthState::Banned && prev_state != DomainHealthState::Banned
+            {
                 newly_banned.push((
                     proxy_id.clone(),
                     ev.slot_id.clone(),
                     domain.clone(),
-                    new_streak,
+                    tr.new_streak,
                     code_str.clone(),
+                    tr.banned_until,
                 ));
-            } else if new_state == DomainHealthState::Healthy
+            } else if tr.new_state == DomainHealthState::Healthy
                 && prev_state != DomainHealthState::Healthy
             {
                 recovered_domains.push((proxy_id.clone(), domain.clone()));
             }
 
             let entry = dirty.entry(key).or_insert_with(|| AggregatedDomainUpdate {
-                state: new_state,
-                banned_until,
-                fail_streak: new_streak,
+                state: tr.new_state,
+                banned_until: tr.banned_until,
+                fail_streak: tr.new_streak,
                 ewma_latency_ms: new_ewma,
                 delta_403: 0,
                 delta_429: 0,
                 delta_200: 0,
                 last_error_code: None,
             });
-            entry.state = new_state;
-            entry.banned_until = banned_until;
-            entry.fail_streak = new_streak;
+            entry.state = tr.new_state;
+            entry.banned_until = tr.banned_until;
+            entry.fail_streak = tr.new_streak;
             entry.ewma_latency_ms = new_ewma;
-            entry.delta_403 += d403;
-            entry.delta_429 += d429;
-            entry.delta_200 += d200;
-            entry.last_error_code = Some(code_str);
+            entry.delta_403 += tr.delta_403;
+            entry.delta_429 += tr.delta_429;
+            entry.delta_200 += tr.delta_200;
+            if !(matches!(status_code, 200..=399) && tr.new_state == DomainHealthState::Banned) {
+                entry.last_error_code = Some(code_str);
+            }
 
             processed += 1;
         }
@@ -379,13 +492,13 @@ impl Store {
                 .await?;
             }
 
-            for (proxy_id, slot_id, domain, streak, code_str) in newly_banned {
+            for (proxy_id, slot_id, domain, streak, code_str, ban_until) in newly_banned {
                 let pname = proxy_names
                     .get(&proxy_id)
                     .map(String::as_str)
                     .unwrap_or(&proxy_id);
                 let ttl_min = if code_str == "http_429" {
-                    10
+                    RATE_LIMIT_BAN_TTL_MINS
                 } else {
                     DEFAULT_BAN_TTL_MINS
                 };
@@ -409,7 +522,7 @@ impl Store {
                     }),
                 )
                 .await?;
-                self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str)
+                self.reconcile_slots_after_domain_ban(&proxy_id, &domain, &code_str, ban_until)
                     .await?;
             }
         }
@@ -477,6 +590,7 @@ impl Store {
         banned_proxy_id: &str,
         domain_key: &str,
         reason: &str,
+        override_expires_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         let all_slots = self.list_slots().await?;
         let proxies = self.list_proxies().await?;
@@ -529,7 +643,7 @@ impl Store {
                             domain_key,
                             backup_id,
                             reason,
-                            None,
+                            override_expires_at,
                         )
                         .await?;
                         self.record_event(
@@ -566,6 +680,8 @@ impl Store {
             if h.state == DomainHealthState::Banned {
                 if let Some(until) = h.banned_until {
                     if until <= now {
+                        self.recovery_streaks
+                            .reset(&(h.proxy_id.clone(), h.domain_key.clone()));
                         self.upsert_domain_health(
                             &h.proxy_id,
                             &h.domain_key,
@@ -589,7 +705,18 @@ impl Store {
             }
         }
 
-        // 2. Check proxy expirations.
+        // 2. Prune expired auto-created slot domain overrides so traffic returns to primary.
+        for slot in self.list_slots().await? {
+            for ov in slot.domain_overrides {
+                if ov.expires_at.map(|exp| exp <= now).unwrap_or(false) {
+                    self.clear_slot_domain_override(&slot.id, &ov.domain_key)
+                        .await?;
+                    changed = true;
+                }
+            }
+        }
+
+        // 3. Check proxy expirations.
         let proxies = self.list_proxies().await?;
         for p in proxies {
             if let Some(exp) = p.expires_at {
@@ -737,5 +864,127 @@ mod tests {
         let h2 = store.get_domain_health(pid, "api.two.example").await.unwrap().unwrap();
         assert_eq!(h2.state, DomainHealthState::Banned);
         assert_eq!(h2.l7_403_1h, 3);
+    }
+
+    #[tokio::test]
+    async fn single_200_does_not_reset_active_ban_or_half_open_and_overrides_expire() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([9u8; 32]))
+            .await
+            .unwrap();
+        let parsed = parse_bulk_proxies(
+            "http://10.2.2.1:8080\nhttp://10.2.2.2:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticDc,
+            &[],
+        );
+        store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+        store
+            .create_project(CreateProjectInput {
+                slug: "hyst".into(),
+                name: "Hysteresis".into(),
+                declared_domains: vec!["shop.example".into()],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 2,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+        let slot = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "hyst".into(),
+                external_identity_id: "w:hyst".into(),
+                label: "H".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedByDomain,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+
+        let pid = slot.primary_proxy_id.clone().unwrap();
+        let ok_ev = TelemetryEventInput {
+            slot_id: slot.id.clone(),
+            domain: "shop.example".into(),
+            status_code: Some(200),
+            latency_ms: Some(25.0),
+            error_code: None,
+        };
+
+        store
+            .set_domain_ban(&pid, "shop.example", true, Some(15), "waf_403")
+            .await
+            .unwrap();
+        // Clear auto override so telemetry attributes to `pid`.
+        store
+            .clear_slot_domain_override(&slot.id, "shop.example")
+            .await
+            .unwrap();
+
+        // Active ban ignores a stray 200 and preserves last_error_code.
+        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
+        let h_active = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        assert_eq!(h_active.state, DomainHealthState::Banned);
+        assert_eq!(h_active.last_error_code.as_deref(), Some("waf_403"));
+
+        // Move into HalfOpen directly; requires RECOVERY_SUCCESS_THRESHOLD consecutive 200s.
+        store
+            .upsert_domain_health(
+                &pid,
+                "shop.example",
+                DomainHealthState::HalfOpen,
+                None,
+                0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                Some("ban_ttl_expired"),
+            )
+            .await
+            .unwrap();
+        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
+        let h1 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        assert_eq!(h1.state, DomainHealthState::HalfOpen);
+
+        store.ingest_telemetry_batch(&[ok_ev.clone()]).await.unwrap();
+        let h2 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        assert_eq!(h2.state, DomainHealthState::HalfOpen);
+
+        store.ingest_telemetry_batch(&[ok_ev]).await.unwrap();
+        let h3 = store.get_domain_health(&pid, "shop.example").await.unwrap().unwrap();
+        assert_eq!(h3.state, DomainHealthState::Healthy);
+
+        // Expired preflight_failover override is filtered from snapshot and pruned in housekeeping.
+        let backup = store
+            .list_proxies()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id != pid)
+            .unwrap();
+        store
+            .upsert_slot_domain_override(
+                &slot.id,
+                "shop.example",
+                &backup.id,
+                "preflight_failover",
+                Some(Utc::now() - Duration::seconds(5)),
+            )
+            .await
+            .unwrap();
+        let snap = store.compile_routing_snapshot(1).await.unwrap();
+        assert!(
+            !snap.slots[&slot.id]
+                .domain_overrides
+                .contains_key("shop.example")
+        );
+        assert!(store.run_housekeeping().await.unwrap());
+        let slot_after = store.get_slot(&slot.id).await.unwrap().unwrap();
+        assert!(slot_after.domain_overrides.is_empty());
     }
 }

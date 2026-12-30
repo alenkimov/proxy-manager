@@ -1,12 +1,15 @@
 use crate::classify::{classify_target, extract_tls_sni, is_telegram_dc_ip};
 use crate::upstream::dial_with_preflight_failover;
-use crate::{DataPlaneContext, DataPlaneEvent, relay_tunnel};
+use crate::{DataPlaneContext, DataPlaneEvent, emit_dp_event, relay_tunnel};
 use pm_core::snapshot::RouteResolution;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+const TLS_SNI_PEEK_CAP: usize = 4096;
+const TLS_SNI_PEEK_TIMEOUT: Duration = Duration::from_millis(20);
 
 pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) {
     // 1. Greeting: VER(1) | NMETHODS(1) | METHODS(1..255)
@@ -126,7 +129,6 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
     // Determine domain_key cleanly (if IPv4 and not a Telegram DC, optionally inspect SNI after reply;
     // for domain names ATYP=0x03 and Telegram DC IPs, domain_key is known immediately pre-connect!).
     let mut domain_key = classify_target(&target_host, None);
-    let mut initial_peeked: Option<Vec<u8>> = None;
 
     // For non-Telegram raw IPv4 on port 443, we still resolve before reply, OR if the client sends
     // ClientHello immediately after we accept, we can classify accurately; here we route with IP
@@ -151,11 +153,15 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
         };
 
     if collision_warning {
-        let _ = ctx.events_tx.try_send(DataPlaneEvent::DomainCollision {
-            slot_id: slot_id.clone(),
-            proxy_id: candidates.first().map(|c| c.id.clone()).unwrap_or_default(),
-            domain_key: domain_key.clone(),
-        });
+        emit_dp_event(
+            &ctx.events_tx,
+            &ctx.metrics,
+            DataPlaneEvent::DomainCollision {
+                slot_id: slot_id.clone(),
+                proxy_id: candidates.first().map(|c| c.id.clone()).unwrap_or_default(),
+                domain_key: domain_key.clone(),
+            },
+        );
     }
 
     let (mut upstream, chosen_proxy) = match dial_with_preflight_failover(
@@ -181,20 +187,15 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
     }
 
     // Optional non-blocking read-only SNI peek when an IP-only client connects to :443 (non-Telegram).
+    let mut initial_peeked: Option<Vec<u8>> = None;
     if is_raw_ipv4 && target_port == 443 {
         if let Ok(ip) = target_host.parse::<Ipv4Addr>() {
             if !is_telegram_dc_ip(ip) {
-                let mut sni_buf = vec![0u8; 1024];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(Duration::from_millis(20), client.read(&mut sni_buf)).await
-                {
-                    if n > 0 {
-                        sni_buf.truncate(n);
-                        if let Some(sni) = extract_tls_sni(&sni_buf) {
-                            domain_key = classify_target(&target_host, Some(&sni));
-                        }
-                        initial_peeked = Some(sni_buf);
+                if let Some((peeked, sni)) = peek_tls_sni(&mut client).await {
+                    if let Some(host) = sni {
+                        domain_key = classify_target(&target_host, Some(&host));
                     }
+                    initial_peeked = Some(peeked);
                 }
             }
         }
@@ -215,6 +216,40 @@ pub async fn handle_socks5_client(mut client: TcpStream, ctx: DataPlaneContext) 
         domain_key,
     )
     .await;
+}
+
+async fn peek_tls_sni(client: &mut TcpStream) -> Option<(Vec<u8>, Option<String>)> {
+    let deadline = tokio::time::Instant::now() + TLS_SNI_PEEK_TIMEOUT;
+    let mut buf = vec![0u8; TLS_SNI_PEEK_CAP];
+    let mut filled = 0usize;
+
+    loop {
+        if filled >= TLS_SNI_PEEK_CAP {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, client.read(&mut buf[filled..])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                filled += n;
+                // Stop immediately for non-TLS payloads or once the TLS ClientHello record is complete.
+                if filled < 5 || buf[0] != 0x16 || buf[1] != 0x03 {
+                    break;
+                }
+                let expected = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                if filled >= expected.min(TLS_SNI_PEEK_CAP) {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+
+    if filled == 0 {
+        return None;
+    }
+    buf.truncate(filled);
+    let sni = extract_tls_sni(&buf);
+    Some((buf, sni))
 }
 
 async fn send_socks5_reply(client: &mut TcpStream, rep: u8) -> std::io::Result<()> {

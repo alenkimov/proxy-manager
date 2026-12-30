@@ -1,5 +1,5 @@
 use crate::allocator::{AllocationQuery, rank_candidate_proxies};
-use crate::crypto::{decode_hash_hex, verify_token_constant_time};
+use crate::crypto::{decode_hash_hex, hash_token_bytes, verify_token_constant_time};
 use crate::db::Store;
 use crate::models::{
     DomainHealthState, FailoverMode, ProjectView, ProxyCredentials, ProxyProtocol, ProxyStatus,
@@ -9,6 +9,7 @@ use anyhow::Result;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use subtle::ConstantTimeEq;
 
 /// Lock-free compiled upstream proxy target stored inside `ArcSwap<RoutingSnapshot>`.
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub struct RoutingSnapshot {
     pub proxy_exclusive_owners: HashMap<(String, String), HashSet<String>>,
     /// Tag -> ordered list of healthy proxy IDs for stateless `pool.<tag>.<project>` selectors.
     pub tag_pools: HashMap<String, Vec<String>>,
+    /// Optional BLAKE3 hash of the dedicated dynamic pool token (`PM_POOL_TOKEN`).
+    pub pool_token_hash: Option<[u8; 32]>,
     pool_rr_cursor: AtomicUsize,
 }
 
@@ -85,6 +88,7 @@ impl RoutingSnapshot {
             projects: HashMap::new(),
             proxy_exclusive_owners: HashMap::new(),
             tag_pools: HashMap::new(),
+            pool_token_hash: None,
             pool_rr_cursor: AtomicUsize::new(0),
         }
     }
@@ -106,9 +110,10 @@ impl RoutingSnapshot {
         if let Some(rest) = username.strip_prefix("pool.") {
             let mut parts = rest.splitn(2, '.');
             let tag = parts.next().unwrap_or("").to_ascii_lowercase();
-            let _project = parts.next().unwrap_or("default");
-            // Dynamic pools require any valid slot token or open local pool if configured; for now
-            // verify non-empty password matches any existing slot token or "local" if no auth required.
+            let project = parts.next().unwrap_or("default");
+            if !self.verify_pool_auth(project, password) {
+                return RouteResolution::AuthFailed;
+            }
             if let Some(pool_ids) = self.tag_pools.get(&tag) {
                 if pool_ids.is_empty() {
                     return RouteResolution::NoHealthyProxy;
@@ -138,6 +143,27 @@ impl RoutingSnapshot {
         }
 
         RouteResolution::AuthFailed
+    }
+
+    fn verify_pool_auth(&self, project: &str, password: &str) -> bool {
+        if password.is_empty() {
+            return false;
+        }
+        let actual = hash_token_bytes(password);
+        if let Some(ref expected) = self.pool_token_hash {
+            return actual.ct_eq(expected).into();
+        }
+        let project_scoped = self.projects.values().any(|p| p.slug == project)
+            || self.slots.values().any(|s| s.project_slug == project);
+        let mut matched = false;
+        for slot in self.slots.values() {
+            if project_scoped && slot.project_slug != project {
+                continue;
+            }
+            let eq: bool = actual.ct_eq(&slot.token_hash).into();
+            matched |= eq;
+        }
+        matched
     }
 
     fn resolve_slot(&self, slot: &CompiledSlot, domain: &str) -> RouteResolution {
@@ -207,6 +233,14 @@ impl RoutingSnapshot {
             }
         }
     }
+}
+
+fn read_pool_token_hash() -> Option<[u8; 32]> {
+    std::env::var("PM_POOL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| hash_token_bytes(&s))
 }
 
 impl Store {
@@ -338,6 +372,7 @@ impl Store {
             let domain_overrides: HashMap<String, String> = slot
                 .domain_overrides
                 .iter()
+                .filter(|o| o.expires_at.map(|e| e > now).unwrap_or(true))
                 .map(|o| (o.domain_key.clone(), o.proxy_id.clone()))
                 .collect();
 
@@ -364,7 +399,104 @@ impl Store {
             projects: compiled_projects,
             proxy_exclusive_owners,
             tag_pools,
+            pool_token_hash: read_pool_token_hash(),
             pool_rr_cursor: AtomicUsize::new(0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proxy(id: &str, tag: &str) -> CompiledProxy {
+        CompiledProxy {
+            id: id.into(),
+            label: id.into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            credentials: None,
+            status: ProxyStatus::Active,
+            tags: HashSet::from([tag.to_string()]),
+            banned_domains: HashSet::new(),
+        }
+    }
+
+    fn sample_slot(id: &str, project_slug: &str, token: &str, proxy_id: &str) -> CompiledSlot {
+        CompiledSlot {
+            id: id.into(),
+            project_id: format!("prj_{project_slug}"),
+            project_slug: project_slug.into(),
+            token_hash: hash_token_bytes(token),
+            primary_proxy_id: Some(proxy_id.into()),
+            domain_overrides: HashMap::new(),
+            backup_pool: Vec::new(),
+            failover_mode: FailoverMode::PerDomain,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_requires_valid_pool_or_project_slot_token() {
+        let mut snap = RoutingSnapshot::from_parts(
+            1,
+            HashMap::from([("p1".into(), sample_proxy("p1", "eu"))]),
+            HashMap::from([
+                ("s_a".into(), sample_slot("s_a", "proj_a", "tok_a", "p1")),
+                ("s_b".into(), sample_slot("s_b", "proj_b", "tok_b", "p1")),
+            ]),
+        );
+        snap.tag_pools.insert("eu".into(), vec!["p1".into()]);
+
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "", "example.com"),
+            RouteResolution::AuthFailed
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "wrong", "example.com"),
+            RouteResolution::AuthFailed
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "tok_b", "example.com"),
+            RouteResolution::AuthFailed
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "tok_a", "example.com"),
+            RouteResolution::Chain { slot_id: None, .. }
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.default", "tok_b", "example.com"),
+            RouteResolution::Chain { slot_id: None, .. }
+        ));
+
+        snap.pool_token_hash = Some(hash_token_bytes("pool_secret"));
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "tok_a", "example.com"),
+            RouteResolution::AuthFailed
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.proj_a", "pool_secret", "example.com"),
+            RouteResolution::Chain { slot_id: None, .. }
+        ));
+    }
+
+    #[test]
+    fn dynamic_pool_fails_closed_when_no_tokens_configured() {
+        let mut snap = RoutingSnapshot::from_parts(
+            1,
+            HashMap::from([("p1".into(), sample_proxy("p1", "eu"))]),
+            HashMap::new(),
+        );
+        snap.tag_pools.insert("eu".into(), vec!["p1".into()]);
+
+        assert!(matches!(
+            snap.resolve("pool.eu.default", "", "example.com"),
+            RouteResolution::AuthFailed
+        ));
+        assert!(matches!(
+            snap.resolve("pool.eu.default", "local", "example.com"),
+            RouteResolution::AuthFailed
+        ));
     }
 }

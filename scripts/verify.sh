@@ -53,13 +53,14 @@ node -e '
 const { execSync } = require("child_process");
 const fs = require("fs");
 const files = execSync("git ls-files", { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
-const re = /BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z\-_]{35}|STORE_PASSWORD\s*=\s*\S+/;
+const secretRe = /BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY|(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z\-_]{35}|STORE_PASSWORD\s*=\s*\S+/;
+const pathRe = /[A-Za-z]:\\Users\\[^\\\s"']+|(?<![A-Za-z0-9_])\/Users\/[^/\s"']+/i;
 for (const f of files) {
   if (/\.(png|jpg|jpeg|webp|ico|svg|woff2?|lock)$/.test(f)) continue;
   if (f === "scripts/verify.ps1" || f === "scripts/verify.sh") continue;
   if (!fs.existsSync(f)) continue;
   const text = fs.readFileSync(f, "utf8");
-  if (re.test(text)) {
+  if (secretRe.test(text) || pathRe.test(text)) {
     console.error(`VERIFY FAILED: Secret pattern detected in ${f}`);
     process.exit(1);
   }

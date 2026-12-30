@@ -176,4 +176,49 @@ mod tests {
 
         assert_eq!(extract_tls_sni(&record).as_deref(), Some("api.example.com"));
     }
+
+    #[test]
+    fn extracts_sni_from_pq_sized_client_hello_over_1500_bytes() {
+        let host = b"pq.example.com";
+        let mut ext = Vec::new();
+        // Simulate large PQ key_share / padding extension placed before SNI.
+        let pad_len: u16 = 1600;
+        ext.extend_from_slice(&0x0015u16.to_be_bytes());
+        ext.extend_from_slice(&pad_len.to_be_bytes());
+        ext.extend(std::iter::repeat_n(0u8, pad_len as usize));
+
+        ext.extend_from_slice(&0u16.to_be_bytes());
+        let sni_list_len = (1 + 2 + host.len()) as u16;
+        ext.extend_from_slice(&(2 + sni_list_len).to_be_bytes());
+        ext.extend_from_slice(&sni_list_len.to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        ext.extend_from_slice(host);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        hs.extend_from_slice(&[0, 0, 0]);
+        hs.extend_from_slice(&[0x03, 0x03]);
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&2u16.to_be_bytes());
+        hs.extend_from_slice(&[0x13, 0x01]);
+        hs.push(1);
+        hs.push(0);
+        hs.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        hs.extend_from_slice(&ext);
+
+        let body_len = (hs.len() - 4) as u32;
+        hs[1] = ((body_len >> 16) & 0xFF) as u8;
+        hs[2] = ((body_len >> 8) & 0xFF) as u8;
+        hs[3] = (body_len & 0xFF) as u8;
+
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+
+        assert!(record.len() > 1600 && record.len() < 4096);
+        assert_eq!(extract_tls_sni(&record).as_deref(), Some("pq.example.com"));
+    }
 }

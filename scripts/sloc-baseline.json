@@ -5,18 +5,16 @@
     "max_fn": 150
   },
   "files_over_max": {
-    "crates/pm-core/src/db.rs": 1773,
+    "crates/pm-core/src/db.rs": 1767,
     "ui/src/components/ProxiesView.tsx": 3204
   },
   "functions_over_max": {
     "crates/pm-core/src/allocator.rs::rank_candidate_proxies": 236,
     "crates/pm-core/src/db.rs::sync_provider_proxies": 200,
-    "crates/pm-core/src/health.rs::ingest_telemetry_batch": 251,
-    "crates/pm-dataplane/src/http_connect.rs::handle_http_client": 160,
-    "crates/pm-dataplane/src/socks5.rs::handle_socks5_client": 185,
+    "crates/pm-core/src/health.rs::ingest_telemetry_batch": 229,
+    "crates/pm-dataplane/src/socks5.rs::handle_socks5_client": 183,
     "crates/pm-dataplane/src/upstream.rs::handshake_socks5": 208,
     "crates/pm-server/src/main.rs::run": 154,
-    "crates/pm-server/src/state.rs::spawn_background_tasks": 175,
     "crates/pm-server/src/tray.rs::run_tray_loop": 153,
     "ui/src/App.tsx::App": 520,
     "ui/src/components/CountryFlag.tsx::renderFlag": 271,
