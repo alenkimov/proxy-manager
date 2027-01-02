@@ -6,7 +6,7 @@ mod slots;
 pub use alerts::AlertInput;
 pub use providers::{ProviderConfigSecret, ProviderProxySyncItem, ProviderSyncReport};
 pub use proxies::{BulkImportReport, ProxyPatch, RawProxyRecord};
-pub use slots::{CreateProjectInput, DomainHealthUpdate, InsertSlotParams};
+pub use slots::{CreateProjectInput, DomainHealthUpdate, InsertSlotParams, ProjectPatch};
 
 use crate::crypto::SecretVault;
 use crate::models::ProxyProviderMeta;
@@ -136,7 +136,7 @@ pub(super) fn parse_str_vec(raw: String) -> Vec<String> {
     })
 }
 
-pub(super) fn parse_dt(raw: String) -> DateTime<Utc> {
+pub(crate) fn parse_dt(raw: String) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&raw)
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|e| {

@@ -248,12 +248,16 @@ pub fn build_router(state: AppState) -> Router {
             "/projects",
             get(slots::list_projects).post(slots::create_project),
         )
+        .route("/projects/{slug}", patch(slots::patch_project))
         .route("/slots", get(slots::list_slots))
         .route("/slots/ensure", post(slots::ensure_slot))
         .route("/slots/{id}", delete(slots::delete_slot))
         .route("/slots/{id}/swap", post(slots::swap_slot))
         .route("/slots/{id}/lease", post(slots::lease_slot_direct))
+        .route("/rebalance/plan", post(slots::rebalance_plan))
+        .route("/rebalance/apply", post(slots::rebalance_apply))
         .route("/telemetry/events", post(ingest_telemetry))
+        .route("/telemetry/endpoints", get(list_endpoint_metrics))
         .route("/alerts", get(list_alerts))
         .route("/alerts/ack-all", post(ack_all_alerts))
         .route("/alerts/{id}/ack", post(ack_alert))
@@ -534,6 +538,29 @@ async fn ingest_telemetry(
 }
 
 #[derive(Deserialize)]
+struct EndpointMetricsQuery {
+    proxy_id: Option<String>,
+    domain: Option<String>,
+    endpoint_class: Option<String>,
+}
+
+async fn list_endpoint_metrics(
+    State(state): State<AppState>,
+    Query(q): Query<EndpointMetricsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let metrics = state
+        .store
+        .list_endpoint_metrics(
+            q.proxy_id.as_deref(),
+            q.domain.as_deref(),
+            q.endpoint_class.as_deref(),
+            chrono::Utc::now(),
+        )
+        .await?;
+    Ok(Json(serde_json::json!({ "metrics": metrics })))
+}
+
+#[derive(Deserialize)]
 struct AlertQuery {
     #[serde(default)]
     only_unacked: bool,
@@ -804,6 +831,230 @@ mod tests {
             .await
             .unwrap();
         assert!(spoof.headers().get("access-control-allow-origin").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave5_http_projects_endpoints_and_rebalance_routes() {
+        use pm_core::allocator::EnsureSlotRequest;
+        use pm_core::models::{FailoverMode, IsolationMode, ProxyKind, ProxyProtocol};
+        use pm_core::parser::parse_bulk_proxies;
+
+        let state = make_test_state().await;
+        let parsed = parse_bulk_proxies(
+            "http://10.20.1.1:8080\nhttp://10.20.2.1:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticIsp,
+            &[],
+        );
+        let rep = state.store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+        let (p1, p2) = (rep.proxy_ids[0].clone(), rep.proxy_ids[1].clone());
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}/api/v1");
+
+        // 1. Idempotent POST /projects + PATCH /projects/{slug}
+        let created: serde_json::Value = client
+            .post(format!("{base}/projects"))
+            .json(&serde_json::json!({
+                "slug": "wave5",
+                "name": "Wave 5",
+                "declared_domains": ["api.wave5.example"],
+                "default_max_accounts_per_proxy": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["changed"], true);
+
+        let synced: serde_json::Value = client
+            .post(format!("{base}/projects"))
+            .json(&serde_json::json!({
+                "slug": "wave5",
+                "name": "Wave 5",
+                "exclusive_domains": ["api.wave5.example"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(synced["changed"], true);
+        assert_eq!(synced["project"]["exclusive_domains"][0], "api.wave5.example");
+
+        let preserved: serde_json::Value = client
+            .post(format!("{base}/projects"))
+            .json(&serde_json::json!({
+                "slug": "wave5",
+                "name": "Wave 5"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preserved["changed"], false);
+        assert_eq!(preserved["project"]["exclusive_domains"][0], "api.wave5.example");
+
+        let patched: serde_json::Value = client
+            .patch(format!("{base}/projects/wave5"))
+            .json(&serde_json::json!({ "exclusive_domains": [] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(patched["project"]["exclusive_domains"].as_array().unwrap().is_empty());
+
+        let missing = client
+            .patch(format!("{base}/projects/does_not_exist"))
+            .json(&serde_json::json!({ "name": "Nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 2. Slot on p1 (slow=150ms) while p2 is fast (20ms) -> telemetry endpoint metrics.
+        let slot = state
+            .store
+            .ensure_slot(EnsureSlotRequest {
+                project: "wave5".into(),
+                external_identity_id: "acct:1".into(),
+                label: "A1".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::ExclusiveProxy,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: Some(p1.clone()),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .ingest_telemetry_batch(&[TelemetryEventInput {
+                slot_id: slot.id.clone(),
+                domain: "api.wave5.example".into(),
+                endpoint_class: None,
+                status_code: Some(200),
+                latency_ms: Some(150.0),
+                error_code: None,
+            }])
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_proxy_intel(
+                &p2,
+                &pm_core::models::ProxyIntelView {
+                    exit_ip: Some("10.20.2.1".into()),
+                    country_code: Some("DE".into()),
+                    country_name: None,
+                    city: None,
+                    asn: None,
+                    asn_org: None,
+                    ip_type: None,
+                    fraud_score: Some(0),
+                    blocklist_hits: vec![],
+                    ping_ms: Some(20),
+                    connect_ms: Some(20),
+                    dns_ok: true,
+                    last_error: None,
+                    checked_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let eps: serde_json::Value = client
+            .get(format!("{base}/telemetry/endpoints?proxy_id={p1}&endpoint_class=default"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(eps["metrics"].as_array().unwrap().len(), 1);
+        assert_eq!(eps["metrics"][0]["endpoint_class"], "default");
+
+        // 3. /rebalance/plan is read-only; /rebalance/apply defaults to dry_run=true.
+        let plan: serde_json::Value = client
+            .post(format!("{base}/rebalance/plan"))
+            .json(&serde_json::json!({ "switching_cost_ms": 20.0, "cooldown_sec": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["applied"], false);
+        assert_eq!(plan["swaps"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["swaps"][0]["new_proxy_id"], p2);
+        assert_eq!(
+            state.store.get_slot(&slot.id).await.unwrap().unwrap().primary_proxy_id.as_deref(),
+            Some(p1.as_str())
+        );
+
+        let apply_default: serde_json::Value = client
+            .post(format!("{base}/rebalance/apply"))
+            .json(&serde_json::json!({ "switching_cost_ms": 20.0, "cooldown_sec": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(apply_default["dry_run"], true);
+        assert_eq!(apply_default["applied"], false);
+        assert_eq!(
+            state.store.get_slot(&slot.id).await.unwrap().unwrap().primary_proxy_id.as_deref(),
+            Some(p1.as_str())
+        );
+
+        let applied: serde_json::Value = client
+            .post(format!("{base}/rebalance/apply"))
+            .json(&serde_json::json!({ "switching_cost_ms": 20.0, "cooldown_sec": 0, "dry_run": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(applied["dry_run"], false);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["applied_count"], 1);
+        assert_eq!(
+            state.store.get_slot(&slot.id).await.unwrap().unwrap().primary_proxy_id.as_deref(),
+            Some(p2.as_str())
+        );
+
+        // Cooldown engages immediately on subsequent plan.
+        let post_cooldown: serde_json::Value = client
+            .post(format!("{base}/rebalance/plan"))
+            .json(&serde_json::json!({ "switching_cost_ms": 0.0, "cooldown_sec": 600 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(post_cooldown["swaps"].as_array().unwrap().len(), 0);
+        assert_eq!(post_cooldown["skipped"][0]["reason"], "cooldown");
+
         server.abort();
     }
 }

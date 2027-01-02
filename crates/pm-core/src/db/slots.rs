@@ -1,5 +1,9 @@
 use super::{Store, parse_dt, parse_opt_dt, parse_str_vec};
 use crate::crypto::{generate_slot_token, hash_token_hex};
+use crate::endpoint_metrics::{
+    BucketDelta, EndpointMetricDelta, apply_endpoint_metrics_tx, is_rto_error_code,
+    record_bucket_and_read_1h_tx, rto_rate, window_cutoff_minute,
+};
 use crate::models::{
     DomainHealthState, DomainHealthView, FailoverMode, IsolationMode, ProjectView,
     SlotDomainOverrideView, SlotView, make_slot_id, normalize_domain_key,
@@ -22,6 +26,26 @@ pub struct CreateProjectInput {
     pub default_max_accounts_per_proxy: i64,
     #[serde(default)]
     pub allow_direct_credentials: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectPatch {
+    pub name: Option<String>,
+    pub declared_domains: Option<Vec<String>>,
+    pub exclusive_domains: Option<Vec<String>>,
+    pub default_max_accounts_per_proxy: Option<i64>,
+    pub allow_direct_credentials: Option<bool>,
+}
+
+fn normalize_domain_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for d in raw {
+        let clean = normalize_domain_key(d);
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    out
 }
 
 fn default_one() -> i64 {
@@ -88,18 +112,8 @@ impl Store {
         }
         let id = format!("prj_{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
         let now = Utc::now();
-        let declared: Vec<String> = input
-            .declared_domains
-            .iter()
-            .map(|d| normalize_domain_key(d))
-            .filter(|d| !d.is_empty())
-            .collect();
-        let exclusive: Vec<String> = input
-            .exclusive_domains
-            .iter()
-            .map(|d| normalize_domain_key(d))
-            .filter(|d| !d.is_empty())
-            .collect();
+        let declared = normalize_domain_list(&input.declared_domains);
+        let exclusive = normalize_domain_list(&input.exclusive_domains);
 
         sqlx::query(
             r#"INSERT INTO projects (
@@ -136,6 +150,112 @@ impl Store {
         })
     }
 
+    /// Idempotent project creation: if `slug` already exists and `exclusive_domains` is non-empty,
+    /// updates `exclusive_domains` on the existing row; otherwise preserves existing DB values.
+    /// Returns `(project, updated_or_created)`.
+    pub async fn upsert_project_idempotent(
+        &self,
+        input: CreateProjectInput,
+    ) -> Result<(ProjectView, bool)> {
+        let slug = input.slug.trim().to_ascii_lowercase();
+        let exclusive = normalize_domain_list(&input.exclusive_domains);
+        if let Some(existing) = self.get_project_by_slug(&slug).await? {
+            if !exclusive.is_empty() && exclusive != existing.exclusive_domains {
+                let updated = self
+                    .patch_project(
+                        &slug,
+                        ProjectPatch {
+                            exclusive_domains: Some(exclusive),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("project '{slug}' disappeared during sync"))?;
+                return Ok((updated, true));
+            }
+            return Ok((existing, false));
+        }
+
+        match self.create_project(input).await {
+            Ok(p) => Ok((p, true)),
+            Err(err) if err.to_string().contains("UNIQUE constraint failed") => {
+                let existing = self
+                    .get_project_by_slug(&slug)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("project '{slug}' disappeared after conflict"))?;
+                if !exclusive.is_empty() && exclusive != existing.exclusive_domains {
+                    let updated = self
+                        .patch_project(
+                            &slug,
+                            ProjectPatch {
+                                exclusive_domains: Some(exclusive),
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("project '{slug}' disappeared during sync"))?;
+                    return Ok((updated, true));
+                }
+                Ok((existing, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn patch_project(
+        &self,
+        slug: &str,
+        patch: ProjectPatch,
+    ) -> Result<Option<ProjectView>> {
+        let norm_slug = slug.trim().to_ascii_lowercase();
+        let Some(existing) = self.get_project_by_slug(&norm_slug).await? else {
+            return Ok(None);
+        };
+        let next_name = patch
+            .name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(existing.name);
+        let next_declared = patch
+            .declared_domains
+            .map(|d| normalize_domain_list(&d))
+            .unwrap_or(existing.declared_domains);
+        let next_exclusive = patch
+            .exclusive_domains
+            .map(|d| normalize_domain_list(&d))
+            .unwrap_or(existing.exclusive_domains);
+        let next_max_accounts = patch
+            .default_max_accounts_per_proxy
+            .map(|v| v.max(1))
+            .unwrap_or(existing.default_max_accounts_per_proxy);
+        let next_allow_direct = patch
+            .allow_direct_credentials
+            .unwrap_or(existing.allow_direct_credentials);
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"UPDATE projects
+               SET name = ?,
+                   declared_domains_json = ?,
+                   exclusive_domains_json = ?,
+                   default_max_accounts_per_proxy = ?,
+                   allow_direct_credentials = ?,
+                   updated_at = ?
+               WHERE slug = ?"#,
+        )
+        .bind(&next_name)
+        .bind(serde_json::to_string(&next_declared)?)
+        .bind(serde_json::to_string(&next_exclusive)?)
+        .bind(next_max_accounts)
+        .bind(if next_allow_direct { 1i64 } else { 0i64 })
+        .bind(&now)
+        .bind(&norm_slug)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_project_by_slug(&norm_slug).await
+    }
+
     pub async fn list_projects(&self) -> Result<Vec<ProjectView>> {
         let rows = sqlx::query(
             r#"SELECT p.id, p.slug, p.name, p.declared_domains_json, p.exclusive_domains_json,
@@ -155,7 +275,7 @@ impl Store {
                       (SELECT COUNT(*) FROM slots s WHERE s.project_id = p.id) AS slot_cnt
                FROM projects p WHERE p.slug = ?"#,
         )
-        .bind(slug)
+        .bind(slug.trim().to_ascii_lowercase())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(row_to_project_view))
@@ -350,8 +470,32 @@ impl Store {
     }
 
     pub async fn upsert_domain_health(&self, u: DomainHealthUpdate<'_>) -> Result<()> {
+        self.upsert_domain_health_at(u, 0, Utc::now()).await
+    }
+
+    pub async fn upsert_domain_health_at(
+        &self,
+        u: DomainHealthUpdate<'_>,
+        delta_l4_ok: i64,
+        now_dt: DateTime<Utc>,
+    ) -> Result<()> {
         let domain = normalize_domain_key(u.domain_key);
-        let now = Utc::now().to_rfc3339();
+        let now = now_dt.to_rfc3339();
+        let is_rto = u.delta_l4 > 0 && is_rto_error_code(u.last_error_code);
+        let bucket_delta = BucketDelta {
+            l4_errors: u.delta_l4,
+            l4_ok: delta_l4_ok,
+            rto_errors: if is_rto { u.delta_l4 } else { 0 },
+            l7_403: u.delta_403,
+            l7_429: u.delta_429,
+            l7_200: u.delta_200,
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let (l4_1h, c403_1h, c429_1h, c200_1h) =
+            record_bucket_and_read_1h_tx(&mut tx, u.proxy_id, &domain, now_dt, &bucket_delta)
+                .await?;
+
         sqlx::query(
             r#"INSERT INTO proxy_domain_health (
                 proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
@@ -362,10 +506,10 @@ impl Store {
                 banned_until = excluded.banned_until,
                 fail_streak = excluded.fail_streak,
                 ewma_latency_ms = COALESCE(excluded.ewma_latency_ms, proxy_domain_health.ewma_latency_ms),
-                l4_errors_1h = proxy_domain_health.l4_errors_1h + ?,
-                l7_403_1h = proxy_domain_health.l7_403_1h + ?,
-                l7_429_1h = proxy_domain_health.l7_429_1h + ?,
-                l7_200_1h = proxy_domain_health.l7_200_1h + ?,
+                l4_errors_1h = excluded.l4_errors_1h,
+                l7_403_1h = excluded.l7_403_1h,
+                l7_429_1h = excluded.l7_429_1h,
+                l7_200_1h = excluded.l7_200_1h,
                 last_error_code = COALESCE(excluded.last_error_code, proxy_domain_health.last_error_code),
                 updated_at = excluded.updated_at"#,
         )
@@ -375,18 +519,29 @@ impl Store {
         .bind(u.banned_until.map(|d| d.to_rfc3339()))
         .bind(u.fail_streak)
         .bind(u.ewma_latency_ms)
-        .bind(u.delta_l4)
-        .bind(u.delta_403)
-        .bind(u.delta_429)
-        .bind(u.delta_200)
+        .bind(l4_1h)
+        .bind(c403_1h)
+        .bind(c429_1h)
+        .bind(c200_1h)
         .bind(u.last_error_code)
         .bind(&now)
-        .bind(u.delta_l4)
-        .bind(u.delta_403)
-        .bind(u.delta_429)
-        .bind(u.delta_200)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        if u.delta_l4 > 0 {
+            let mut ep_delta = EndpointMetricDelta::default();
+            for _ in 0..u.delta_l4 {
+                ep_delta.record_l4(is_rto);
+            }
+            let mut deltas = HashMap::new();
+            deltas.insert(
+                (u.proxy_id.to_string(), domain, "default".to_string()),
+                ep_delta,
+            );
+            apply_endpoint_metrics_tx(&mut tx, now_dt, &deltas).await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -395,12 +550,43 @@ impl Store {
         proxy_id: &str,
         domain_key: &str,
     ) -> Result<Option<DomainHealthView>> {
+        self.get_domain_health_at(proxy_id, domain_key, Utc::now())
+            .await
+    }
+
+    pub async fn get_domain_health_at(
+        &self,
+        proxy_id: &str,
+        domain_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DomainHealthView>> {
         let domain = normalize_domain_key(domain_key);
+        let cutoff = window_cutoff_minute(now);
         let row = sqlx::query(
-            r#"SELECT proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
-                      l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
-               FROM proxy_domain_health WHERE proxy_id = ? AND domain_key = ?"#,
+            r#"SELECT h.proxy_id, h.domain_key, h.state, h.banned_until, h.fail_streak, h.ewma_latency_ms,
+                      COALESCE(b.l4_errors, 0) AS l4_errors_1h,
+                      COALESCE(b.l4_ok, 0) AS l4_ok_1h,
+                      COALESCE(b.rto_errors, 0) AS rto_errors_1h,
+                      COALESCE(b.l7_403, 0) AS l7_403_1h,
+                      COALESCE(b.l7_429, 0) AS l7_429_1h,
+                      COALESCE(b.l7_200, 0) AS l7_200_1h,
+                      h.last_error_code, h.updated_at
+               FROM proxy_domain_health h
+               LEFT JOIN (
+                   SELECT proxy_id, domain_key,
+                          SUM(l4_errors) AS l4_errors,
+                          SUM(l4_ok) AS l4_ok,
+                          SUM(rto_errors) AS rto_errors,
+                          SUM(l7_403) AS l7_403,
+                          SUM(l7_429) AS l7_429,
+                          SUM(l7_200) AS l7_200
+                   FROM proxy_health_buckets
+                   WHERE bucket_minute >= ?
+                   GROUP BY proxy_id, domain_key
+               ) b ON b.proxy_id = h.proxy_id AND b.domain_key = h.domain_key
+               WHERE h.proxy_id = ? AND h.domain_key = ?"#,
         )
+        .bind(cutoff)
         .bind(proxy_id)
         .bind(domain)
         .fetch_optional(&self.pool)
@@ -412,11 +598,32 @@ impl Store {
         &self,
         proxy_id: &str,
     ) -> Result<Vec<DomainHealthView>> {
+        let cutoff = window_cutoff_minute(Utc::now());
         let rows = sqlx::query(
-            r#"SELECT proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
-                      l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
-               FROM proxy_domain_health WHERE proxy_id = ? ORDER BY updated_at DESC"#,
+            r#"SELECT h.proxy_id, h.domain_key, h.state, h.banned_until, h.fail_streak, h.ewma_latency_ms,
+                      COALESCE(b.l4_errors, 0) AS l4_errors_1h,
+                      COALESCE(b.l4_ok, 0) AS l4_ok_1h,
+                      COALESCE(b.rto_errors, 0) AS rto_errors_1h,
+                      COALESCE(b.l7_403, 0) AS l7_403_1h,
+                      COALESCE(b.l7_429, 0) AS l7_429_1h,
+                      COALESCE(b.l7_200, 0) AS l7_200_1h,
+                      h.last_error_code, h.updated_at
+               FROM proxy_domain_health h
+               LEFT JOIN (
+                   SELECT proxy_id, domain_key,
+                          SUM(l4_errors) AS l4_errors,
+                          SUM(l4_ok) AS l4_ok,
+                          SUM(rto_errors) AS rto_errors,
+                          SUM(l7_403) AS l7_403,
+                          SUM(l7_429) AS l7_429,
+                          SUM(l7_200) AS l7_200
+                   FROM proxy_health_buckets
+                   WHERE bucket_minute >= ?
+                   GROUP BY proxy_id, domain_key
+               ) b ON b.proxy_id = h.proxy_id AND b.domain_key = h.domain_key
+               WHERE h.proxy_id = ? ORDER BY h.updated_at DESC"#,
         )
+        .bind(cutoff)
         .bind(proxy_id)
         .fetch_all(&self.pool)
         .await?;
@@ -424,11 +631,32 @@ impl Store {
     }
 
     pub async fn list_all_domain_health_flat(&self) -> Result<Vec<DomainHealthView>> {
+        let cutoff = window_cutoff_minute(Utc::now());
         let rows = sqlx::query(
-            r#"SELECT proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
-                      l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
-               FROM proxy_domain_health ORDER BY updated_at DESC"#,
+            r#"SELECT h.proxy_id, h.domain_key, h.state, h.banned_until, h.fail_streak, h.ewma_latency_ms,
+                      COALESCE(b.l4_errors, 0) AS l4_errors_1h,
+                      COALESCE(b.l4_ok, 0) AS l4_ok_1h,
+                      COALESCE(b.rto_errors, 0) AS rto_errors_1h,
+                      COALESCE(b.l7_403, 0) AS l7_403_1h,
+                      COALESCE(b.l7_429, 0) AS l7_429_1h,
+                      COALESCE(b.l7_200, 0) AS l7_200_1h,
+                      h.last_error_code, h.updated_at
+               FROM proxy_domain_health h
+               LEFT JOIN (
+                   SELECT proxy_id, domain_key,
+                          SUM(l4_errors) AS l4_errors,
+                          SUM(l4_ok) AS l4_ok,
+                          SUM(rto_errors) AS rto_errors,
+                          SUM(l7_403) AS l7_403,
+                          SUM(l7_429) AS l7_429,
+                          SUM(l7_200) AS l7_200
+                   FROM proxy_health_buckets
+                   WHERE bucket_minute >= ?
+                   GROUP BY proxy_id, domain_key
+               ) b ON b.proxy_id = h.proxy_id AND b.domain_key = h.domain_key
+               ORDER BY h.updated_at DESC"#,
         )
+        .bind(cutoff)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(row_to_domain_health).collect())
@@ -488,6 +716,18 @@ fn row_to_override_view(r: sqlx::sqlite::SqliteRow) -> SlotDomainOverrideView {
 }
 
 fn row_to_domain_health(r: sqlx::sqlite::SqliteRow) -> DomainHealthView {
+    let l4_errors_1h: i64 = r.get("l4_errors_1h");
+    let l4_ok_1h: i64 = r.get("l4_ok_1h");
+    let rto_errors_1h: i64 = r.get("rto_errors_1h");
+    let l7_403_1h: i64 = r.get("l7_403_1h");
+    let l7_429_1h: i64 = r.get("l7_429_1h");
+    let l7_200_1h: i64 = r.get("l7_200_1h");
+    let l7_total = l7_200_1h + l7_403_1h + l7_429_1h;
+    let rate_429_1h = if l7_total > 0 {
+        (l7_429_1h as f64 / l7_total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     DomainHealthView {
         proxy_id: r.get("proxy_id"),
         domain_key: r.get("domain_key"),
@@ -495,11 +735,96 @@ fn row_to_domain_health(r: sqlx::sqlite::SqliteRow) -> DomainHealthView {
         banned_until: parse_opt_dt(r.get("banned_until")),
         fail_streak: r.get("fail_streak"),
         ewma_latency_ms: r.get("ewma_latency_ms"),
-        l4_errors_1h: r.get("l4_errors_1h"),
-        l7_403_1h: r.get("l7_403_1h"),
-        l7_429_1h: r.get("l7_429_1h"),
-        l7_200_1h: r.get("l7_200_1h"),
+        l4_errors_1h,
+        l7_403_1h,
+        l7_429_1h,
+        l7_200_1h,
+        rto_errors_1h,
+        rto_rate_1h: rto_rate(rto_errors_1h, l4_ok_1h, l7_200_1h, l7_403_1h, l7_429_1h),
+        rate_429_1h,
         last_error_code: r.get("last_error_code"),
         updated_at: parse_dt(r.get("updated_at")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::SecretVault;
+
+    #[tokio::test]
+    async fn upsert_project_syncs_non_empty_exclusive_domains_and_patch_clears() {
+        let store = Store::connect_in_memory(SecretVault::from_bytes([29u8; 32]))
+            .await
+            .unwrap();
+
+        let (p1, changed1) = store
+            .upsert_project_idempotent(CreateProjectInput {
+                slug: "My_App".into(),
+                name: "My App".into(),
+                declared_domains: vec!["API.EXAMPLE.COM".into()],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 2,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+        assert!(changed1);
+        assert_eq!(p1.slug, "my_app");
+        assert!(p1.exclusive_domains.is_empty());
+
+        // Non-empty exclusive_domains updates existing row.
+        let (p2, changed2) = store
+            .upsert_project_idempotent(CreateProjectInput {
+                slug: "my_app".into(),
+                name: "Ignored Name".into(),
+                declared_domains: vec![],
+                exclusive_domains: vec!["https://Shop.Example.COM/path".into()],
+                default_max_accounts_per_proxy: 1,
+                allow_direct_credentials: true,
+            })
+            .await
+            .unwrap();
+        assert!(changed2);
+        assert_eq!(p2.exclusive_domains, vec!["shop.example.com"]);
+        assert_eq!(p2.name, "My App");
+        assert_eq!(p2.default_max_accounts_per_proxy, 2);
+        assert!(!p2.allow_direct_credentials);
+
+        // Omitted/empty exclusive_domains preserves existing DB value.
+        let (p3, changed3) = store
+            .upsert_project_idempotent(CreateProjectInput {
+                slug: "my_app".into(),
+                name: "My App".into(),
+                declared_domains: vec![],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 1,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+        assert!(!changed3);
+        assert_eq!(p3.exclusive_domains, vec!["shop.example.com"]);
+
+        // Explicit PATCH with [] clears exclusive_domains.
+        let p4 = store
+            .patch_project(
+                "my_app",
+                ProjectPatch {
+                    exclusive_domains: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p4.exclusive_domains.is_empty());
+        assert!(
+            store
+                .patch_project("nonexistent", ProjectPatch::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

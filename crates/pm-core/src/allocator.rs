@@ -8,6 +8,8 @@ use chrono::Utc;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+pub use crate::rebalance::compute_rebalance_plan;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct EnsureSlotRequest {
     #[serde(default = "default_project_slug")]

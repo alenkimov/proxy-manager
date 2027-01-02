@@ -1,6 +1,7 @@
 use crate::allocator::{AllocationQuery, rank_candidate_proxies};
 use crate::crypto::{decode_hash_hex, hash_token_bytes, verify_token_constant_time};
 use crate::db::Store;
+use crate::endpoint_metrics::{ProxyRtoStats, is_elevated_rto};
 use crate::models::{
     DomainHealthState, DomainHealthView, FailoverMode, ProjectView, ProxyCredentials,
     ProxyProtocol, ProxyStatus, normalize_domain_key,
@@ -267,12 +268,72 @@ fn partition_domain_health(
     (banned, recovering)
 }
 
+fn select_backup_pool(
+    ranked: Vec<(String, f64)>,
+    target_domains: &[String],
+    project_declared: &[String],
+    rto_stats: &ProxyRtoStats,
+    max_backups: usize,
+) -> Vec<String> {
+    let eff_domains: Vec<String> = if target_domains.is_empty() {
+        project_declared
+            .iter()
+            .map(|d| normalize_domain_key(d))
+            .filter(|d| !d.is_empty())
+            .collect()
+    } else {
+        target_domains
+            .iter()
+            .map(|d| normalize_domain_key(d))
+            .filter(|d| !d.is_empty())
+            .collect()
+    };
+
+    let mut clean = Vec::new();
+    let mut elevated: Vec<(f64, String)> = Vec::new();
+    for (pid, _score) in ranked {
+        let (mut worst_errs, mut worst_rate) = rto_stats
+            .by_proxy
+            .get(&pid)
+            .copied()
+            .unwrap_or((0, 0.0));
+        let mut flagged = is_elevated_rto(worst_errs, worst_rate);
+        for d in &eff_domains {
+            if let Some(&(errs, rate)) = rto_stats.by_proxy_domain.get(&(pid.clone(), d.clone())) {
+                if rate > worst_rate || (rate == worst_rate && errs > worst_errs) {
+                    worst_errs = errs;
+                    worst_rate = rate;
+                }
+                if is_elevated_rto(errs, rate) {
+                    flagged = true;
+                }
+            }
+        }
+        if flagged {
+            elevated.push((worst_rate, pid));
+        } else {
+            clean.push(pid);
+        }
+    }
+
+    if !clean.is_empty() {
+        return clean.into_iter().take(max_backups).collect();
+    }
+    elevated.sort_by(|a, b| a.0.total_cmp(&b.0));
+    elevated
+        .into_iter()
+        .take(max_backups)
+        .map(|(_, pid)| pid)
+        .collect()
+}
+
 impl Store {
     pub async fn compile_routing_snapshot(&self, version: u64) -> Result<RoutingSnapshot> {
         let now = Utc::now();
         let raw_proxies = self.list_all_raw_proxies().await?;
         let proxy_views = self.list_proxies().await?;
         let health_all = self.list_all_domain_health_flat().await?;
+        let rto_stats = self.load_proxy_rto_stats_1h(now).await?;
         let all_slots = self.list_slots().await?;
         let token_hashes = self.load_slot_token_hashes().await?;
         let projects_list = self.list_projects().await?;
@@ -361,7 +422,7 @@ impl Store {
                 exclude.insert(p.clone());
             }
             let backup_pool = if let Some(project) = projects_by_id.get(&slot.project_id) {
-                rank_candidate_proxies(
+                let ranked = rank_candidate_proxies(
                     &AllocationQuery {
                         project,
                         target_domains: &slot.target_domains,
@@ -374,11 +435,14 @@ impl Store {
                     &proxy_views,
                     &all_slots,
                     &projects_by_id,
+                );
+                select_backup_pool(
+                    ranked,
+                    &slot.target_domains,
+                    &project.declared_domains,
+                    &rto_stats,
+                    3,
                 )
-                .into_iter()
-                .take(3)
-                .map(|(id, _)| id)
-                .collect()
             } else {
                 Vec::new()
             };
@@ -513,5 +577,112 @@ mod tests {
             snap.resolve("pool.eu.default", "local", "example.com"),
             RouteResolution::AuthFailed
         ));
+    }
+
+    #[test]
+    fn syn_rto_backup_guard_excludes_high_rto_and_falls_back_gracefully() {
+        let ranked = vec![
+            ("p_rto".into(), 10.0),
+            ("p_single_blip".into(), 20.0),
+            ("p_clean".into(), 30.0),
+        ];
+        let mut rto = ProxyRtoStats::default();
+        // p_rto: 3 timeouts / 4 total = 0.75 (excluded when clean backups exist).
+        rto.by_proxy.insert("p_rto".into(), (3, 0.75));
+        // p_single_blip: 1 timeout / 1 total = 1.0 (< min 2 errors -> still clean).
+        rto.by_proxy.insert("p_single_blip".into(), (1, 1.0));
+
+        let pool = select_backup_pool(
+            ranked,
+            &["api.example.com".into()],
+            &[],
+            &rto,
+            3,
+        );
+        assert_eq!(pool, vec!["p_single_blip", "p_clean"]);
+
+        // When ALL candidates have elevated RTO, fall back sorted by lowest RTO rate.
+        let mut all_bad = ProxyRtoStats::default();
+        all_bad.by_proxy.insert("p_high".into(), (5, 0.90));
+        all_bad.by_proxy.insert("p_mid".into(), (2, 0.40));
+        let fallback = select_backup_pool(
+            vec![("p_high".into(), 10.0), ("p_mid".into(), 20.0)],
+            &["api.example.com".into()],
+            &[],
+            &all_bad,
+            3,
+        );
+        assert_eq!(fallback, vec!["p_mid", "p_high"]);
+    }
+
+    #[tokio::test]
+    async fn compile_snapshot_excludes_connect_timeout_backup_from_pool() {
+        use crate::allocator::EnsureSlotRequest;
+        use crate::crypto::SecretVault;
+        use crate::db::CreateProjectInput;
+        use crate::models::{IsolationMode, ProxyKind};
+        use crate::parser::parse_bulk_proxies;
+
+        let store = Store::connect_in_memory(SecretVault::from_bytes([41u8; 32]))
+            .await
+            .unwrap();
+        let parsed = parse_bulk_proxies(
+            "http://10.9.1.1:8080\nhttp://10.9.2.1:8080\nhttp://10.9.3.1:8080",
+            ProxyProtocol::Http,
+            ProxyKind::StaticDc,
+            &[],
+        );
+        store.import_proxies(&parsed.parsed, 4, None).await.unwrap();
+        store
+            .create_project(CreateProjectInput {
+                slug: "rto".into(),
+                name: "RTO".into(),
+                declared_domains: vec!["api.rto.example".into()],
+                exclusive_domains: vec![],
+                default_max_accounts_per_proxy: 2,
+                allow_direct_credentials: false,
+            })
+            .await
+            .unwrap();
+        let slot = store
+            .ensure_slot(EnsureSlotRequest {
+                project: "rto".into(),
+                external_identity_id: "w:1".into(),
+                label: "W1".into(),
+                required_tags: vec![],
+                target_domains: vec![],
+                isolation_mode: IsolationMode::SharedByDomain,
+                failover_mode: FailoverMode::PerDomain,
+                max_accounts_per_proxy_override: None,
+                preferred_proxy_id: None,
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        let primary = slot.primary_proxy_id.clone().unwrap();
+        let others: Vec<String> = store
+            .list_proxies()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.id != primary)
+            .map(|p| p.id)
+            .collect();
+        let bad_backup = &others[0];
+        let good_backup = &others[1];
+
+        store
+            .record_l4_failure(bad_backup, "api.rto.example", "connect_timeout", false)
+            .await
+            .unwrap();
+        store
+            .record_l4_failure(bad_backup, "api.rto.example", "connect_timeout", false)
+            .await
+            .unwrap();
+
+        let snap = store.compile_routing_snapshot(1).await.unwrap();
+        let pool = &snap.slots[&slot.id].backup_pool;
+        assert!(pool.contains(good_backup));
+        assert!(!pool.contains(bad_backup));
     }
 }

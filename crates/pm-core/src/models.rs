@@ -247,7 +247,28 @@ pub struct DomainHealthView {
     pub l7_403_1h: i64,
     pub l7_429_1h: i64,
     pub l7_200_1h: i64,
+    #[serde(default)]
+    pub rto_errors_1h: i64,
+    #[serde(default)]
+    pub rto_rate_1h: f64,
+    #[serde(default)]
+    pub rate_429_1h: f64,
     pub last_error_code: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointClassMetricsView {
+    pub proxy_id: String,
+    pub domain_key: String,
+    pub endpoint_class: String,
+    pub sample_weight: f64,
+    pub ewma_latency_ms: Option<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub rto_rate: f64,
+    pub rate_429: f64,
+    pub rate_403: f64,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -424,9 +445,30 @@ pub struct TelemetryEventInput {
     pub slot_id: String,
     pub domain: String,
     #[serde(default)]
+    pub endpoint_class: Option<String>,
+    #[serde(default)]
     pub status_code: Option<u16>,
     pub latency_ms: Option<f64>,
     pub error_code: Option<String>,
+}
+
+/// Normalizes an optional caller-supplied endpoint class label into a bounded lowercase token.
+pub fn normalize_endpoint_class(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "default".to_string();
+    };
+    let clean: String = s
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '-' | ':'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

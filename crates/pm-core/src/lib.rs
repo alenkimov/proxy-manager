@@ -1,8 +1,10 @@
 pub mod allocator;
 pub mod crypto;
 pub mod db;
+pub mod endpoint_metrics;
 pub mod health;
 pub mod models;
 pub mod parser;
 pub mod provider;
+pub mod rebalance;
 pub mod snapshot;

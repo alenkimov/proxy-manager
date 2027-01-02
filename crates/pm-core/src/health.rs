@@ -1,8 +1,11 @@
 use crate::allocator::{AllocationQuery, rank_candidate_proxies};
 use crate::db::{AlertInput, DomainHealthUpdate, Store};
+use crate::endpoint_metrics::{
+    BucketDelta, EndpointMetricDelta, apply_endpoint_metrics_tx, record_bucket_and_read_1h_tx,
+};
 use crate::models::{
     AlertSeverity, DomainHealthState, DomainHealthView, FailoverMode, ProjectView, ProxyStatus,
-    TelemetryEventInput, normalize_domain_key,
+    TelemetryEventInput, normalize_domain_key, normalize_endpoint_class,
 };
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -226,6 +229,7 @@ struct NewlyBannedEvent {
 
 struct TelemetryBatchPlan {
     dirty: HashMap<(String, String), AggregatedDomainUpdate>,
+    endpoint_deltas: HashMap<(String, String, String), EndpointMetricDelta>,
     payment_required_hits: Vec<(String, String, String)>,
     newly_banned: Vec<NewlyBannedEvent>,
     recovered_domains: Vec<(String, String)>,
@@ -238,14 +242,16 @@ impl Store {
         events: &[TelemetryEventInput],
         slots: &HashMap<String, crate::models::SlotView>,
         health_cache: &HashMap<(String, String), DomainHealthView>,
+        now_dt: DateTime<Utc>,
     ) -> TelemetryBatchPlan {
         let mut dirty: HashMap<(String, String), AggregatedDomainUpdate> = HashMap::new();
+        let mut endpoint_deltas: HashMap<(String, String, String), EndpointMetricDelta> =
+            HashMap::new();
         let mut payment_required_hits = Vec::new();
         let mut newly_banned = Vec::new();
         let mut recovered_domains = Vec::new();
         let mut seen_payment_proxies = HashSet::new();
         let mut processed = 0usize;
-        let now_dt = Utc::now();
 
         for ev in events {
             let Some(status_code) = ev.status_code else {
@@ -343,11 +349,18 @@ impl Store {
                 entry.last_error_code = Some(code_str);
             }
 
+            let ep_class = normalize_endpoint_class(ev.endpoint_class.as_deref());
+            endpoint_deltas
+                .entry((proxy_id, domain, ep_class))
+                .or_default()
+                .record_l7(status_code, ev.latency_ms, ev.error_code.as_deref());
+
             processed += 1;
         }
 
         TelemetryBatchPlan {
             dirty,
+            endpoint_deltas,
             payment_required_hits,
             newly_banned,
             recovered_domains,
@@ -355,8 +368,8 @@ impl Store {
         }
     }
 
-    async fn flush_telemetry_tx(&self, plan: &TelemetryBatchPlan) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+    async fn flush_telemetry_tx(&self, plan: &TelemetryBatchPlan, now_dt: DateTime<Utc>) -> Result<()> {
+        let now = now_dt.to_rfc3339();
         let mut tx = self.pool.begin().await?;
 
         for (proxy_id, _, _) in &plan.payment_required_hits {
@@ -369,19 +382,31 @@ impl Store {
         }
 
         for ((proxy_id, domain), upd) in &plan.dirty {
+            let bucket_delta = BucketDelta {
+                l4_errors: 0,
+                l4_ok: 0,
+                rto_errors: 0,
+                l7_403: upd.delta_403,
+                l7_429: upd.delta_429,
+                l7_200: upd.delta_200,
+            };
+            let (l4_1h, c403_1h, c429_1h, c200_1h) =
+                record_bucket_and_read_1h_tx(&mut tx, proxy_id, domain, now_dt, &bucket_delta)
+                    .await?;
             sqlx::query(
                 r#"INSERT INTO proxy_domain_health (
                     proxy_id, domain_key, state, banned_until, fail_streak, ewma_latency_ms,
                     l4_errors_1h, l7_403_1h, l7_429_1h, l7_200_1h, last_error_code, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(proxy_id, domain_key) DO UPDATE SET
                     state = excluded.state,
                     banned_until = excluded.banned_until,
                     fail_streak = excluded.fail_streak,
                     ewma_latency_ms = COALESCE(excluded.ewma_latency_ms, proxy_domain_health.ewma_latency_ms),
-                    l7_403_1h = proxy_domain_health.l7_403_1h + ?,
-                    l7_429_1h = proxy_domain_health.l7_429_1h + ?,
-                    l7_200_1h = proxy_domain_health.l7_200_1h + ?,
+                    l4_errors_1h = excluded.l4_errors_1h,
+                    l7_403_1h = excluded.l7_403_1h,
+                    l7_429_1h = excluded.l7_429_1h,
+                    l7_200_1h = excluded.l7_200_1h,
                     last_error_code = COALESCE(excluded.last_error_code, proxy_domain_health.last_error_code),
                     updated_at = excluded.updated_at"#,
             )
@@ -391,17 +416,17 @@ impl Store {
             .bind(upd.banned_until.map(|d| d.to_rfc3339()))
             .bind(upd.fail_streak)
             .bind(upd.ewma_latency_ms)
-            .bind(upd.delta_403)
-            .bind(upd.delta_429)
-            .bind(upd.delta_200)
+            .bind(l4_1h)
+            .bind(c403_1h)
+            .bind(c429_1h)
+            .bind(c200_1h)
             .bind(upd.last_error_code.as_deref())
             .bind(&now)
-            .bind(upd.delta_403)
-            .bind(upd.delta_429)
-            .bind(upd.delta_200)
             .execute(&mut *tx)
             .await?;
         }
+
+        apply_endpoint_metrics_tx(&mut tx, now_dt, &plan.endpoint_deltas).await?;
 
         tx.commit().await?;
         Ok(())
@@ -585,6 +610,14 @@ impl Store {
     /// Processes async L7 telemetry batches sent off the sniper hot path (`403`, `429`, `200`, `latency_ms`).
     /// Aggregates per `(proxy_id, domain_key)` in memory and commits in a single SQLite transaction.
     pub async fn ingest_telemetry_batch(&self, events: &[TelemetryEventInput]) -> Result<usize> {
+        self.ingest_telemetry_batch_at(events, Utc::now()).await
+    }
+
+    pub async fn ingest_telemetry_batch_at(
+        &self,
+        events: &[TelemetryEventInput],
+        now_dt: DateTime<Utc>,
+    ) -> Result<usize> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -601,12 +634,12 @@ impl Store {
             .map(|h| ((h.proxy_id.clone(), h.domain_key.clone()), h))
             .collect();
 
-        let plan = self.aggregate_telemetry_events(events, &slots, &health_cache);
+        let plan = self.aggregate_telemetry_events(events, &slots, &health_cache, now_dt);
         let processed = plan.processed;
         if plan.dirty.is_empty() && plan.payment_required_hits.is_empty() {
             return Ok(processed);
         }
-        self.flush_telemetry_tx(&plan).await?;
+        self.flush_telemetry_tx(&plan, now_dt).await?;
         drop(health_cache);
         self.emit_telemetry_side_effects(plan).await?;
         Ok(processed)
@@ -685,19 +718,23 @@ impl Store {
             200,
             &self.recovery_streaks,
         );
-        self.upsert_domain_health(DomainHealthUpdate {
-            proxy_id,
-            domain_key: &domain,
-            state: tr.new_state,
-            banned_until: tr.banned_until,
-            fail_streak: tr.new_streak,
-            ewma_latency_ms: None,
-            delta_l4: 0,
-            delta_403: 0,
-            delta_429: 0,
-            delta_200: 0,
-            last_error_code: None,
-        })
+        self.upsert_domain_health_at(
+            DomainHealthUpdate {
+                proxy_id,
+                domain_key: &domain,
+                state: tr.new_state,
+                banned_until: tr.banned_until,
+                fail_streak: tr.new_streak,
+                ewma_latency_ms: None,
+                delta_l4: 0,
+                delta_403: 0,
+                delta_429: 0,
+                delta_200: 0,
+                last_error_code: None,
+            },
+            1,
+            Utc::now(),
+        )
         .await?;
         if tr.new_state == DomainHealthState::Healthy {
             let _ = self.resolve_proxy_domain_alerts(proxy_id, &domain).await;
@@ -796,6 +833,11 @@ impl Store {
     pub async fn run_housekeeping(&self) -> Result<bool> {
         let now = Utc::now();
         let mut changed = false;
+
+        // 0. Prune expired 1h health window buckets and refresh materialized counters.
+        if self.prune_health_buckets_and_sync(now).await? > 0 {
+            changed = true;
+        }
 
         // 1. Transition expired domain bans to half_open and heal stale degraded/half_open rows.
         let stale_cutoff = now - Duration::minutes(STALE_DOMAIN_RECOVERY_MINS);
@@ -1066,6 +1108,7 @@ mod tests {
         let ok_ev = TelemetryEventInput {
             slot_id: slot.id.clone(),
             domain: "shop.example".into(),
+            endpoint_class: None,
             status_code: Some(200),
             latency_ms: Some(25.0),
             error_code: None,

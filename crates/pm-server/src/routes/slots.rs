@@ -6,7 +6,8 @@ use axum::{
     http::StatusCode,
 };
 use pm_core::allocator::EnsureSlotRequest;
-use pm_core::db::CreateProjectInput;
+use pm_core::db::{CreateProjectInput, ProjectPatch};
+use pm_core::rebalance::RebalanceRequest;
 use pm_dataplane::SwapPolicy;
 use serde::Deserialize;
 
@@ -21,26 +22,81 @@ pub(super) async fn create_project(
     State(state): State<AppState>,
     Json(input): Json<CreateProjectInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let project = match state.store.create_project(input).await {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("UNIQUE constraint failed") {
-                return Err(ApiError::coded(
-                    StatusCode::CONFLICT,
-                    "err.project_slug_exists",
-                    "project with this slug already exists",
-                    None,
-                ));
-            }
-            return Err(err.into());
+    let (project, changed) = state.store.upsert_project_idempotent(input).await?;
+    if changed {
+        if let Err(e) = state.reload_snapshot().await {
+            tracing::warn!(error = %e, "failed to reload snapshot after create_project");
         }
+        state.notify_change("projects");
+    }
+    Ok(Json(serde_json::json!({ "project": project, "changed": changed })))
+}
+
+pub(super) async fn patch_project(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Json(patch): Json<ProjectPatch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(project) = state.store.patch_project(&slug, patch).await? else {
+        return Err(ApiError::coded(
+            StatusCode::NOT_FOUND,
+            "err.project_not_found",
+            "project not found",
+            None,
+        ));
     };
     if let Err(e) = state.reload_snapshot().await {
-        tracing::warn!(error = %e, "failed to reload snapshot after create_project");
+        tracing::warn!(slug = %slug, error = %e, "failed to reload snapshot after patch_project");
     }
     state.notify_change("projects");
     Ok(Json(serde_json::json!({ "project": project })))
+}
+
+pub(super) async fn rebalance_plan(
+    State(state): State<AppState>,
+    Json(req): Json<RebalanceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let plan = state.store.plan_rebalance(&req).await.map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("max ") {
+            ApiError::coded(StatusCode::BAD_REQUEST, "err.rebalance_too_large", msg, None)
+        } else {
+            err.into()
+        }
+    })?;
+    Ok(Json(serde_json::to_value(plan).map_err(anyhow::Error::from)?))
+}
+
+pub(super) async fn rebalance_apply(
+    State(state): State<AppState>,
+    Json(req): Json<RebalanceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let plan = state.store.apply_rebalance(&req).await.map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("max ") {
+            ApiError::coded(StatusCode::BAD_REQUEST, "err.rebalance_too_large", msg, None)
+        } else {
+            err.into()
+        }
+    })?;
+    if plan.applied && plan.applied_count > 0 {
+        if let Err(e) = state.reload_snapshot().await {
+            tracing::warn!(error = %e, "failed to reload snapshot after rebalance_apply");
+        }
+        let policy = if req.cancel_active_tunnels {
+            SwapPolicy::ForceCancel
+        } else {
+            SwapPolicy::DrainNewOnly
+        };
+        for sw in &plan.swaps {
+            state
+                .registry
+                .apply_for_slot(&sw.slot_id, sw.old_proxy_id.as_deref(), policy);
+        }
+        state.notify_change("slots");
+        state.notify_change("proxies");
+    }
+    Ok(Json(serde_json::to_value(plan).map_err(anyhow::Error::from)?))
 }
 
 pub(super) async fn list_slots(
